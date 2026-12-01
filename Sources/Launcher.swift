@@ -17,33 +17,38 @@ enum LampApplication {
 @MainActor
 private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    private static let panelWidth: CGFloat = 560
+    private static let searchHeight: CGFloat = 64
+
     private let title = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Lamp"
     private let log = Logger(subsystem: "local.frequent-search", category: "launcher")
-    private let fileSearch = FileSearch()
-    private let panel = SearchPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 450),
-                                    styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
+    private let panel = SearchPanel(
+        contentRect: NSRect(x: 0, y: 0, width: Launcher.panelWidth, height: Launcher.searchHeight),
+        styleMask: [.borderless], backing: .buffered, defer: false
+    )
     private let field = NSTextField(string: "")
     private let table = NSTableView()
+    private let scroll = NSScrollView()
+    private let divider = NSBox()
+    private let notice = NSView()
     private let message = NSTextField(labelWithString: "")
-    private let help = NSTextField(labelWithString: "")
+    private lazy var noticeHeight = notice.heightAnchor.constraint(equalToConstant: 0)
     private let icons = NSCache<NSURL, NSImage>()
     private let modifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
     private let historyURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent(Bundle.main.bundleIdentifier ?? "local.frequent-search", isDirectory: true)
         .appendingPathComponent("usage.json")
-    private lazy var mode = NSSegmentedControl(labels: ["应用", "文件", "内容"], trackingMode: .selectOne,
-                                               target: self, action: #selector(changeMode))
     private lazy var hotKey = GlobalHotKey { [weak self] in self?.toggle() }
     private var statusItem: NSStatusItem?
     private var shortcutItems: [NSMenuItem] = []
     private var history = UsageHistory()
-    private var apps: [SearchEntry] = []
-    private var candidates: [SearchEntry] = []
-    private var rows: [SearchEntry] = []
+    private var apps: [AppEntry] = []
+    private var rows: [AppEntry] = []
     private var appLoad: Task<Void, Never>?
     private var catalogTime: Date?
     private var request = SearchRequest("")
     private var searchSession = 0
+    private var waitingForActivation = false
     private var isOpening = false
 
     private var rememberKeywords: Bool { UserDefaults.standard.object(forKey: "rememberKeywords") as? Bool ?? true }
@@ -61,6 +66,12 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         return false
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard waitingForActivation else { return }
+        waitingForActivation = false
+        showKeyPanel()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         hotKey.uninstall()
     }
@@ -69,77 +80,118 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         panel.title = title
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = false
         panel.hidesOnDeactivate = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.animationBehavior = .none
+        panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.delegate = self
         panel.handleKey = { [weak self] event in self?.handleKey(event) ?? false }
 
-        mode.selectedSegment = 0
-        mode.setAccessibilityLabel("搜索范围")
-        mode.setContentHuggingPriority(.required, for: .vertical)
+        let surface = NSVisualEffectView()
+        surface.material = .popover
+        surface.state = .active
+        surface.blendingMode = .behindWindow
+        surface.wantsLayer = true
+        surface.layer?.cornerRadius = 17
+        surface.layer?.cornerCurve = .continuous
+        surface.layer?.masksToBounds = true
+        panel.contentView = surface
 
+        let badge = NSView()
+        badge.wantsLayer = true
+        badge.layer?.backgroundColor = NSColor(srgbRed: 0.16, green: 0.19, blue: 0.25, alpha: 1).cgColor
+        badge.layer?.cornerRadius = 9
+        let glyph = NSImageView(image: LampGlyph.image)
+        glyph.contentTintColor = NSColor(srgbRed: 1, green: 0.79, blue: 0.49, alpha: 1)
+        badge.addSubview(glyph)
+
+        field.placeholderString = "搜索应用"
+        field.setAccessibilityLabel("搜索应用")
         field.delegate = self
-        field.font = .systemFont(ofSize: 21, weight: .medium)
+        field.font = .systemFont(ofSize: 24, weight: .regular)
         field.usesSingleLineMode = true
-        field.bezelStyle = .roundedBezel
-        field.setAccessibilityLabel("搜索")
+        field.isBezeled = false
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.lineBreakMode = .byClipping
+        let header = NSView()
+        header.addSubview(badge)
+        header.addSubview(field)
 
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("result"))
+        configureResultsTable()
+        divider.boxType = .separator
+        divider.isHidden = true
+        message.font = .systemFont(ofSize: 13)
+        message.textColor = .secondaryLabelColor
+        notice.isHidden = true
+        notice.addSubview(message)
+
+        for view in [header, scroll, divider, notice] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            surface.addSubview(view)
+        }
+        for view in [badge, field, glyph, message] { view.translatesAutoresizingMaskIntoConstraints = false }
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: surface.topAnchor),
+            header.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
+            header.heightAnchor.constraint(equalToConstant: Self.searchHeight),
+            badge.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 14),
+            badge.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            badge.widthAnchor.constraint(equalToConstant: 32),
+            badge.heightAnchor.constraint(equalTo: badge.widthAnchor),
+            glyph.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
+            glyph.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            glyph.widthAnchor.constraint(equalToConstant: 18),
+            glyph.heightAnchor.constraint(equalTo: glyph.widthAnchor),
+            field.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 12),
+            field.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
+            field.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            scroll.topAnchor.constraint(equalTo: header.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 6),
+            scroll.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -6),
+            scroll.bottomAnchor.constraint(equalTo: notice.topAnchor),
+            divider.centerYAnchor.constraint(equalTo: scroll.topAnchor),
+            divider.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 14),
+            divider.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -14),
+            divider.heightAnchor.constraint(equalToConstant: 1),
+            notice.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
+            notice.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
+            notice.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
+            noticeHeight,
+            message.leadingAnchor.constraint(equalTo: notice.leadingAnchor, constant: 17),
+            message.trailingAnchor.constraint(lessThanOrEqualTo: notice.trailingAnchor, constant: -17),
+            message.centerYAnchor.constraint(equalTo: notice.centerYAnchor),
+        ])
+        panel.initialFirstResponder = field
+    }
+
+    private func configureResultsTable() {
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("application"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
         table.headerView = nil
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.style = .inset
-        table.rowHeight = 38
+        table.backgroundColor = .clear
+        table.rowHeight = 40
         table.intercellSpacing = NSSize(width: 0, height: 1)
         table.allowsMultipleSelection = false
         table.dataSource = self
         table.delegate = self
         table.target = self
         table.doubleAction = #selector(openClickedResult)
-        table.setAccessibilityLabel("搜索结果")
+        table.setAccessibilityLabel("应用搜索结果")
 
-        let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
         scroll.documentView = table
-        scroll.borderType = .noBorder
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-
-        let results = NSView()
-        results.addSubview(scroll)
-        message.font = .systemFont(ofSize: 13)
-        message.textColor = .secondaryLabelColor
-        message.translatesAutoresizingMaskIntoConstraints = false
-        results.addSubview(message)
-
-        help.font = .systemFont(ofSize: 11)
-        help.textColor = .secondaryLabelColor
-        help.setContentHuggingPriority(.required, for: .vertical)
-
-        let stack = NSStackView(views: [mode, field, results, help])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        let content = NSView()
-        content.addSubview(stack)
-        panel.contentView = content
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
-            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -13),
-            field.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            field.heightAnchor.constraint(equalToConstant: 38),
-            results.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            scroll.leadingAnchor.constraint(equalTo: results.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: results.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: results.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: results.bottomAnchor),
-            message.centerXAnchor.constraint(equalTo: results.centerXAnchor),
-            message.centerYAnchor.constraint(equalTo: results.centerYAnchor),
-        ])
     }
 
     private func installEditMenu() {
@@ -161,12 +213,10 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func configureStatusMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "lamp.desk", accessibilityDescription: title)
-            ?? NSImage(systemSymbolName: "magnifyingglass.circle", accessibilityDescription: title)
+        item.button?.image = LampGlyph.image
         item.button?.setAccessibilityLabel(title)
-        item.button?.toolTip = title
         let menu = NSMenu()
-        menu.addItem(withTitle: "打开 \(title)", action: #selector(present), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "打开 \(title)", action: #selector(openFromMenu), keyEquivalent: "").target = self
         let shortcut = menu.addItem(withTitle: "全局快捷键", action: nil, keyEquivalent: "")
         let choices = NSMenu()
         for key in Shortcut.allCases {
@@ -188,6 +238,11 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let saved = Shortcut(rawValue: UserDefaults.standard.integer(forKey: "shortcut")) ?? .optionSpace
         if !hotKey.register(saved) { _ = hotKey.register(.optionShiftSpace) }
         updateShortcutMenu()
+    }
+
+    @objc private func openFromMenu() {
+        // Let AppKit finish tracking the status menu before the panel takes keyboard focus.
+        DispatchQueue.main.async { [weak self] in self?.present() }
     }
 
     @objc private func changeShortcut(_ sender: NSMenuItem) {
@@ -215,28 +270,56 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let enabled = !rememberKeywords
         UserDefaults.standard.set(enabled, forKey: "rememberKeywords")
         sender.state = enabled ? .on : .off
-        if panel.isVisible { showCandidates() }
+        if panel.isVisible { updateResults() }
     }
 
     private func toggle() {
         if panel.isVisible { dismiss() } else { present() }
     }
 
-    @objc private func present() {
+    private func present() {
         if !panel.isVisible {
             searchSession += 1
             field.stringValue = ""
+            request = SearchRequest("")
             updateResults()
             if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
                 let visible = screen.visibleFrame
-                panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2,
-                                             y: max(visible.minY, visible.maxY - panel.frame.height - 108)))
+                let width = min(Self.panelWidth, visible.width - 32)
+                let top = visible.maxY - min(145, visible.height / 5)
+                panel.setFrame(NSRect(x: visible.midX - width / 2, y: top - Self.searchHeight,
+                                      width: width, height: Self.searchHeight), display: false)
             }
         }
-        NSApp.activate()
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(field)
+        waitingForActivation = !NSApp.isActive
+        if waitingForActivation { NSApp.activate() }
+        showKeyPanel()
         refreshApps()
+    }
+
+    private func showKeyPanel() {
+        panel.makeKeyAndOrderFront(nil)
+        focusSearchField()
+    }
+
+    private func focusSearchField() {
+        if let editor = field.currentEditor(), panel.firstResponder === editor { return }
+        panel.makeFirstResponder(field)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        focusSearchField()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if !waitingForActivation { dismiss() }
+    }
+
+    private func dismiss() {
+        waitingForActivation = false
+        guard panel.isVisible else { return }
+        panel.makeFirstResponder(nil)
+        panel.orderOut(nil)
     }
 
     private func refreshApps() {
@@ -250,97 +333,64 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             self.apps = apps
             self.catalogTime = .now
             self.appLoad = nil
-            if self.panel.isVisible && self.request.mode == .apps {
-                self.candidates = apps
-                self.showCandidates()
-            }
+            if self.panel.isVisible { self.updateResults() }
         }
-    }
-
-    private func dismiss() {
-        fileSearch.cancel()
-        panel.orderOut(nil)
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        dismiss()
-        return false
-    }
-
-    func windowDidResignKey(_ notification: Notification) {
-        if panel.isVisible { dismiss() }
-    }
-
-    @objc private func changeMode() {
-        let prefix = ["", " ", "in "][mode.selectedSegment]
-        field.stringValue = prefix + SearchRequest(field.stringValue).term
-        panel.makeFirstResponder(field)
-        if let editor = field.currentEditor() as? NSTextView {
-            editor.setSelectedRange(NSRange(location: field.stringValue.utf16.count, length: 0))
-        }
-        updateResults()
     }
 
     func controlTextDidChange(_ notification: Notification) {
+        request = SearchRequest(field.stringValue)
         updateResults()
     }
 
     private func updateResults() {
-        request = SearchRequest(field.stringValue)
-        switch request.mode {
-        case .apps:
-            fileSearch.cancel()
-            mode.selectedSegment = 0
-            field.placeholderString = "搜索应用名称或首字母"
-            candidates = apps
-        case .files, .reveal:
-            mode.selectedSegment = 1
-            field.placeholderString = "搜索文件名"
-            candidates = []
-        case .contents:
-            mode.selectedSegment = 2
-            field.placeholderString = "搜索文件内容"
-            candidates = []
-        }
-        help.stringValue = request.mode == .reveal ? "↑↓ 选择    ↩ 在访达中显示    esc 关闭"
-            : "↑↓ 选择    ↩ 打开    ⌘↩ 在访达中显示    esc 关闭"
-        if request.mode == .apps {
-            showCandidates(message: catalogTime == nil ? "正在查找应用…" : nil)
-        } else if request.term.isEmpty {
-            fileSearch.cancel()
-            showCandidates(message: request.mode == .contents ? "输入内容关键词" : "输入文件名")
+        rows = Array(ranked(apps, for: request, history: history, rememberKeywords: rememberKeywords).prefix(30))
+        let emptyMessage: String?
+        if request.term.isEmpty || !rows.isEmpty {
+            emptyMessage = nil
         } else {
-            showCandidates(message: "正在搜索…")
-            fileSearch.run(request) { [weak self] result in
-                self?.candidates = result.entries
-                self?.showCandidates(message: result.message)
-            }
+            emptyMessage = catalogTime == nil ? "正在查找应用…" : "未找到匹配的应用"
         }
+        table.reloadData()
+        resizeResults(message: emptyMessage)
+        if !rows.isEmpty { selectRow(0) }
     }
 
-    private func showCandidates(message emptyText: String? = nil) {
-        rows = Array(ranked(candidates, for: request, history: history, rememberKeywords: rememberKeywords).prefix(30))
-        table.reloadData()
-        message.stringValue = emptyText ?? "没有匹配的结果"
-        message.isHidden = !rows.isEmpty
-        if !rows.isEmpty { selectRow(0) }
+    private func resizeResults(message text: String?) {
+        message.stringValue = text ?? ""
+        notice.isHidden = text == nil
+        scroll.isHidden = rows.isEmpty
+        noticeHeight.constant = text == nil ? 0 : 42
+        let rowHeight = table.rowHeight + table.intercellSpacing.height
+        let resultsHeight = rows.isEmpty ? 0 : CGFloat(min(rows.count, 7)) * rowHeight + 8
+        let height = Self.searchHeight + resultsHeight + noticeHeight.constant
+        divider.isHidden = height == Self.searchHeight
+
+        var frame = panel.frame
+        guard frame.height != height else { return }
+        frame.origin.y = frame.maxY - height
+        frame.size.height = height
+        panel.setFrame(frame, display: panel.isVisible)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        ResultRow()
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let identifier = NSUserInterfaceItemIdentifier("searchResult")
+        let identifier = NSUserInterfaceItemIdentifier("resultCell")
         let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? ResultCell ?? ResultCell()
         cell.identifier = identifier
-        let row = rows[row]
+        let entry = rows[row]
         let icon: NSImage
-        if let cached = icons.object(forKey: row.url as NSURL) {
+        if let cached = icons.object(forKey: entry.url as NSURL) {
             icon = cached
         } else {
-            icon = NSWorkspace.shared.icon(forFile: row.url.path)
-            icons.setObject(icon, forKey: row.url as NSURL)
+            icon = NSWorkspace.shared.icon(forFile: entry.url.path)
+            icons.setObject(icon, forKey: entry.url as NSURL)
         }
-        cell.configure(row, icon: icon)
+        cell.configure(name: entry.title, icon: icon)
         return cell
     }
 
@@ -363,7 +413,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
         case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
             guard pressed.isEmpty || pressed == .command else { return false }
-            if !event.isARepeat { open(row: table.selectedRow, reveal: pressed == .command || request.mode == .reveal) }
+            if !event.isARepeat { open(row: table.selectedRow, reveal: pressed == .command) }
         default:
             return false
         }
@@ -371,7 +421,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     @objc private func openClickedResult() {
-        open(row: table.clickedRow, reveal: request.mode == .reveal)
+        open(row: table.clickedRow, reveal: false)
     }
 
     private func open(row: Int, reveal: Bool) {
@@ -384,30 +434,26 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         let workspace = NSWorkspace.shared
         if reveal {
+            didOpen(entry, request: request)
+            dismiss()
             workspace.activateFileViewerSelecting([entry.url])
-            didOpen(entry, request: request)
-            dismiss()
-        } else if entry.isApp {
-            let session = searchSession
-            isOpening = true
-            workspace.openApplication(at: entry.url, configuration: .init()) { [weak self] _, error in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.isOpening = false
-                    if error == nil { self.didOpen(entry, request: request) }
-                    guard self.searchSession == session else { return }
-                    if error == nil { self.dismiss() } else { self.showFailure("无法打开「\(entry.title)」") }
-                }
+            return
+        }
+
+        let session = searchSession
+        isOpening = true
+        workspace.openApplication(at: entry.url, configuration: .init()) { [weak self] _, error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isOpening = false
+                if error == nil { self.didOpen(entry, request: request) }
+                guard self.searchSession == session && self.panel.isVisible else { return }
+                if error == nil { self.dismiss() } else { self.showFailure("无法打开「\(entry.title)」") }
             }
-        } else if workspace.open(entry.url) {
-            didOpen(entry, request: request)
-            dismiss()
-        } else {
-            showFailure("无法打开「\(entry.title)」")
         }
     }
 
-    private func didOpen(_ entry: SearchEntry, request: SearchRequest) {
+    private func didOpen(_ entry: AppEntry, request: SearchRequest) {
         history.record(entry.id, for: request, rememberKeywords: rememberKeywords)
         do {
             try history.save(to: historyURL)
@@ -417,7 +463,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func showFailure(_ description: String) {
-        help.stringValue = description
+        resizeResults(message: description)
         NSSound.beep()
     }
 }
@@ -425,31 +471,35 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 private final class SearchPanel: NSPanel {
     var handleKey: ((NSEvent) -> Bool)?
 
+    override var canBecomeKey: Bool { true }
+
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown && handleKey?(event) == true { return }
         super.sendEvent(event)
     }
 }
 
+private final class ResultRow: NSTableRowView {
+    override func drawSelection(in dirtyRect: NSRect) {
+        let highlight = bounds.insetBy(dx: 3, dy: 2)
+        NSColor.systemOrange.withAlphaComponent(0.15).setFill()
+        NSBezierPath(roundedRect: highlight, xRadius: 8, yRadius: 8).fill()
+        NSColor.systemOrange.setFill()
+        let marker = NSRect(x: highlight.minX + 2, y: highlight.midY - 7, width: 2, height: 14)
+        NSBezierPath(roundedRect: marker, xRadius: 1, yRadius: 1).fill()
+    }
+}
+
 private final class ResultCell: NSTableCellView {
     private let icon = NSImageView()
     private let name = NSTextField(labelWithString: "")
-    private let path = NSTextField(labelWithString: "")
 
     init() {
         super.init(frame: .zero)
-        name.font = .systemFont(ofSize: 14, weight: .medium)
-        path.font = .systemFont(ofSize: 10)
-        path.textColor = .secondaryLabelColor
-        for label in [name, path] {
-            label.lineBreakMode = .byTruncatingMiddle
-            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        }
-        let labels = NSStackView(views: [name, path])
-        labels.orientation = .vertical
-        labels.alignment = .leading
-        labels.spacing = 1
-        let row = NSStackView(views: [icon, labels])
+        name.font = .systemFont(ofSize: 15, weight: .medium)
+        name.lineBreakMode = .byTruncatingTail
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let row = NSStackView(views: [icon, name])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 10
@@ -458,21 +508,18 @@ private final class ResultCell: NSTableCellView {
         imageView = icon
         textField = name
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 26),
-            icon.heightAnchor.constraint(equalToConstant: 26),
+            icon.widthAnchor.constraint(equalToConstant: 27),
+            icon.heightAnchor.constraint(equalTo: icon.widthAnchor),
         ])
     }
 
     required init?(coder: NSCoder) { nil }
 
-    func configure(_ entry: SearchEntry, icon image: NSImage) {
+    func configure(name title: String, icon image: NSImage) {
         icon.image = image
-        name.stringValue = entry.title
-        path.stringValue = entry.pathHint ?? ""
-        path.isHidden = entry.pathHint == nil
-        toolTip = entry.pathHint.map { _ in entry.url.path }
+        name.stringValue = title
     }
 }

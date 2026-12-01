@@ -1,40 +1,15 @@
 import Foundation
 
-enum SearchMode: Sendable {
-    case apps, files, reveal, contents
-}
-
 struct SearchRequest: Sendable {
-    let mode: SearchMode
     let term: String
 
     init(_ input: String) {
-        if input.first?.isWhitespace == true {
-            mode = .files
-            term = input.trimmingCharacters(in: .whitespacesAndNewlines)
-            return
-        }
-        if let separator = input.firstIndex(where: \.isWhitespace) {
-            let command = input[..<separator].lowercased()
-            if let fileMode = ["open": SearchMode.files, "find": .reveal, "in": .contents][command] {
-                mode = fileMode
-                term = input[separator...].trimmingCharacters(in: .whitespacesAndNewlines)
-                return
-            }
-        }
-        mode = .apps
         term = input.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var historyKey: String? {
         guard !term.isEmpty else { return nil }
-        let scope: String
-        switch mode {
-        case .apps: scope = "app"
-        case .files, .reveal: scope = "file"
-        case .contents: scope = "content"
-        }
-        return "\(scope):\(folded(term))"
+        return "app:\(folded(term))"
     }
 }
 
@@ -42,29 +17,23 @@ func folded(_ text: String) -> String {
     text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
 }
 
-struct SearchEntry: Sendable {
+struct AppEntry: Sendable {
     let id: String
     let title: String
     let url: URL
-    let isApp: Bool
     let lastUsed: Date?
-    let pathHint: String?
     private let names: [SearchName]
 
-    init(id: String, title: String, url: URL, isApp: Bool, aliases: [String],
-         lastUsed: Date? = nil, pathHint: String? = nil) {
+    init(id: String, title: String, url: URL, aliases: [String], lastUsed: Date? = nil) {
         self.id = id
         self.title = title
         self.url = url
-        self.isApp = isApp
         self.lastUsed = lastUsed
-        self.pathHint = pathHint
         names = Set([title] + aliases).filter { !$0.isEmpty }.map(SearchName.init)
     }
 
     func matchQuality(for term: String) -> Int? {
-        if term.isEmpty { return 1 }
-        return names.compactMap { $0.match(term, abbreviations: isApp) }.min()
+        names.compactMap { $0.match(term) }.min()
     }
 }
 
@@ -83,13 +52,13 @@ private struct SearchName: Sendable {
         compact = words.joined()
     }
 
-    func match(_ term: String, abbreviations: Bool) -> Int? {
+    func match(_ term: String) -> Int? {
         if text == term { return 0 }
         if text.hasPrefix(term) { return 1 }
-        if abbreviations && term.count >= 2 && (initials.hasPrefix(term) || compact.hasPrefix(term)) { return 1 }
+        if term.count >= 2 && (initials.hasPrefix(term) || compact.hasPrefix(term)) { return 1 }
         if words.contains(where: { $0.hasPrefix(term) }) { return 2 }
         if text.contains(term) { return 3 }
-        if abbreviations && term.count >= 3 {
+        if term.count >= 3 {
             var unmatched = term[...]
             for character in compact where character == unmatched.first {
                 unmatched.removeFirst()
@@ -148,7 +117,7 @@ struct UsageHistory: Codable, Sendable {
 }
 
 private struct RankedEntry {
-    let entry: SearchEntry
+    let entry: AppEntry
     let preferred: Bool
     let quality: Int
     let count: Int
@@ -163,15 +132,15 @@ private struct RankedEntry {
     }
 }
 
-func ranked(_ entries: [SearchEntry], for request: SearchRequest, history: UsageHistory,
-            rememberKeywords: Bool, now: Date = .now) -> [SearchEntry] {
+func ranked(_ entries: [AppEntry], for request: SearchRequest, history: UsageHistory,
+            rememberKeywords: Bool, now: Date = .now) -> [AppEntry] {
+    guard !request.term.isEmpty else { return [] }
     let term = folded(request.term)
     let preferred = rememberKeywords ? history.preference(for: request, now: now) : nil
     let matches = entries.compactMap { entry -> RankedEntry? in
-        let match = entry.matchQuality(for: term)
-        guard request.mode == .contents || match != nil else { return nil }
+        guard let match = entry.matchQuality(for: term) else { return nil }
         let usage = history.usage(of: entry.id, now: now)
-        return RankedEntry(entry: entry, preferred: entry.id == preferred, quality: match ?? 3,
+        return RankedEntry(entry: entry, preferred: entry.id == preferred, quality: match,
                            count: usage.count, last: usage.last)
     }
 
