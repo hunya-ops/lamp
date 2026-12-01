@@ -84,7 +84,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         panel.hidesOnDeactivate = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -95,9 +95,10 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         surface.material = .popover
         surface.state = .active
         surface.blendingMode = .behindWindow
+        let cornerRadius: CGFloat = 17
+        surface.maskImage = makeMaterialMask(radius: cornerRadius)
         surface.wantsLayer = true
-        surface.layer?.cornerRadius = 17
-        surface.layer?.cornerCurve = .continuous
+        surface.layer?.cornerRadius = cornerRadius
         surface.layer?.masksToBounds = true
         panel.contentView = surface
 
@@ -169,6 +170,18 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             message.centerYAnchor.constraint(equalTo: notice.centerYAnchor),
         ])
         panel.initialFirstResponder = field
+    }
+
+    private func makeMaterialMask(radius: CGFloat) -> NSImage {
+        let side = 2 * radius + 1
+        let mask = NSImage(size: NSSize(width: side, height: side), flipped: false) { bounds in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        mask.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        mask.resizingMode = .stretch
+        return mask
     }
 
     private func configureResultsTable() {
