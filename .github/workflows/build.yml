@@ -1,0 +1,56 @@
+name: Build Lamp
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk macosx swiftc --version
+
+      - name: Run unit tests
+        run: ./test.sh
+
+      - name: Build universal app bundle
+        env:
+          ARCHS: arm64 x86_64
+        run: |
+          ./build.sh dist
+          lipo -info dist/Lamp.app/Contents/MacOS/Lamp
+
+      - name: Package zip and checksum
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/Lamp.app dist/Lamp-macos-universal.zip
+          (cd dist && shasum -a 256 Lamp-macos-universal.zip > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lamp-macos-universal
+          path: |
+            dist/Lamp-macos-universal.zip
+            dist/SHA256SUMS.txt
+          retention-days: 30
