@@ -27,10 +27,10 @@ private func globalEventTapCallback(
     userInfo: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
     guard let userInfo else { return Unmanaged.passUnretained(event) }
+    let hotKey = Unmanaged<GlobalHotKey>.fromOpaque(userInfo).takeUnretainedValue()
     let rawType = type.rawValue
     let modifiers = type == .flagsChanged ? ShortcutModifiers(cgFlags: event.flags) : []
     MainActor.assumeIsolated {
-        let hotKey = Unmanaged<GlobalHotKey>.fromOpaque(userInfo).takeUnretainedValue()
         hotKey.handleTapEvent(rawType: rawType, modifiers: modifiers)
     }
     return Unmanaged.passUnretained(event)
