@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import OSLog
+import ServiceManagement
 
 @main
 enum LampApplication {
@@ -14,50 +15,79 @@ enum LampApplication {
     }
 }
 
+private struct SendableCGImage: @unchecked Sendable {
+    let image: CGImage
+}
+
 @MainActor
 private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
-        NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+        NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     private static let panelWidth: CGFloat = 560
     private static let searchHeight: CGFloat = 64
+    private static let legacyBundleID = "local.frequent-search"
+    private static let quickOpenKeyCodes: [UInt16] = [
+        UInt16(kVK_ANSI_1), UInt16(kVK_ANSI_2), UInt16(kVK_ANSI_3),
+        UInt16(kVK_ANSI_4), UInt16(kVK_ANSI_5), UInt16(kVK_ANSI_6),
+        UInt16(kVK_ANSI_7), UInt16(kVK_ANSI_8), UInt16(kVK_ANSI_9),
+    ]
 
     private let title = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Lamp"
-    private let log = Logger(subsystem: "local.frequent-search", category: "launcher")
+    private let bundleID = Bundle.main.bundleIdentifier ?? "local.lamp"
+    private let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "local.lamp", category: "launcher")
     private let panel = SearchPanel(
         contentRect: NSRect(x: 0, y: 0, width: Launcher.panelWidth, height: Launcher.searchHeight),
         styleMask: [.borderless], backing: .buffered, defer: false
     )
     private let field = NSTextField(string: "")
-    private let table = NSTableView()
+    private let table = NonFocusingTableView()
     private let scroll = NSScrollView()
     private let divider = NSBox()
     private let notice = NSView()
     private let message = NSTextField(labelWithString: "")
     private lazy var noticeHeight = notice.heightAnchor.constraint(equalToConstant: 0)
     private let icons = NSCache<NSURL, NSImage>()
+    private let iconQueue = DispatchQueue(label: "local.lamp.icons", qos: .userInitiated)
+    private let persistenceQueue = DispatchQueue(label: "local.lamp.persistence", qos: .utility)
     private let modifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
-    private let historyURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent(Bundle.main.bundleIdentifier ?? "local.frequent-search", isDirectory: true)
+    private lazy var historyURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent(bundleID, isDirectory: true)
         .appendingPathComponent("usage.json")
     private lazy var hotKey = GlobalHotKey { [weak self] in self?.toggle() }
+
     private var statusItem: NSStatusItem?
     private var shortcutItems: [NSMenuItem] = []
+    private var launchAtLoginItem: NSMenuItem?
     private var history = UsageHistory()
     private var apps: [AppEntry] = []
     private var rows: [AppEntry] = []
+    private var duplicateTitles = Set<String>()
+    private var inFlightIcons = Set<URL>()
     private var appLoad: Task<Void, Never>?
+    private var activationTimeout: Task<Void, Never>?
+    private var catalogWatcher: AppCatalogWatcher?
+    private var workspaceObservers: [any NSObjectProtocol] = []
+    private var catalogDirty = true
     private var catalogTime: Date?
     private var request = SearchRequest("")
     private var searchSession = 0
+    private var openingSession: Int?
     private var waitingForActivation = false
-    private var isOpening = false
 
     private var rememberKeywords: Bool { UserDefaults.standard.object(forKey: "rememberKeywords") as? Bool ?? true }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        history = UsageHistory.load(from: historyURL)
+        icons.countLimit = 256
+        migrateLegacyDataIfNeeded()
+        do {
+            history = try UsageHistory.load(from: historyURL)
+        } catch {
+            log.error("Unable to load search history: \(error.localizedDescription, privacy: .private)")
+            history = UsageHistory()
+        }
         installEditMenu()
         configurePanel()
         configureStatusMenu()
+        startObservingCatalog()
         present()
     }
 
@@ -67,6 +97,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        activationTimeout?.cancel()
+        activationTimeout = nil
         guard waitingForActivation else { return }
         waitingForActivation = false
         showKeyPanel()
@@ -74,6 +106,67 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     func applicationWillTerminate(_ notification: Notification) {
         hotKey.uninstall()
+        catalogWatcher?.stop()
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+        persistenceQueue.sync {}
+    }
+
+    private func migrateLegacyDataIfNeeded() {
+        let manager = FileManager.default
+        let appSupport = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let legacyHistory = appSupport
+            .appendingPathComponent(Self.legacyBundleID, isDirectory: true)
+            .appendingPathComponent("usage.json")
+        if !manager.fileExists(atPath: historyURL.path), manager.fileExists(atPath: legacyHistory.path) {
+            do {
+                try manager.createDirectory(at: historyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try manager.copyItem(at: legacyHistory, to: historyURL)
+            } catch {
+                log.error("Unable to migrate legacy history: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: "migratedLegacyDefaults") else { return }
+        defaults.set(true, forKey: "migratedLegacyDefaults")
+        guard let legacyDefaults = UserDefaults(suiteName: Self.legacyBundleID) else { return }
+        if defaults.object(forKey: "rememberKeywords") == nil,
+           let remember = legacyDefaults.object(forKey: "rememberKeywords") as? Bool {
+            defaults.set(remember, forKey: "rememberKeywords")
+        }
+        if defaults.string(forKey: "shortcutKey") == nil,
+           let raw = legacyDefaults.object(forKey: "shortcut") as? Int,
+           let mapped = Shortcut(legacyRawValue: raw) {
+            defaults.set(mapped.rawValue, forKey: "shortcutKey")
+        }
+    }
+
+    private func startObservingCatalog() {
+        catalogWatcher = AppCatalogWatcher { [weak self] in
+            self?.markCatalogDirty()
+        }
+        catalogWatcher?.start()
+
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.markCatalogDirty()
+                }
+            }
+            workspaceObservers.append(observer)
+        }
+    }
+
+    private func markCatalogDirty() {
+        catalogDirty = true
+        if panel.isVisible {
+            refreshApps()
+        }
     }
 
     private func configurePanel() {
@@ -91,7 +184,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         panel.delegate = self
         panel.handleKey = { [weak self] event in self?.handleKey(event) ?? false }
 
-        let surface = NSVisualEffectView()
+        let surface = PanelSurfaceView()
         surface.material = .popover
         surface.state = .active
         surface.blendingMode = .behindWindow
@@ -100,6 +193,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         surface.wantsLayer = true
         surface.layer?.cornerRadius = cornerRadius
         surface.layer?.masksToBounds = true
+        surface.updateBorderColor()
         panel.contentView = surface
 
         let badge = NSView()
@@ -198,7 +292,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         table.dataSource = self
         table.delegate = self
         table.target = self
-        table.doubleAction = #selector(openClickedResult)
+        table.action = #selector(openClickedResult)
         table.setAccessibilityLabel("应用搜索结果")
 
         scroll.hasVerticalScroller = true
@@ -215,6 +309,9 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         main.addItem(application)
         let edit = NSMenuItem()
         let commands = NSMenu(title: "编辑")
+        commands.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        commands.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        commands.addItem(.separator())
         commands.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         commands.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         commands.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
@@ -228,29 +325,55 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = LampGlyph.image
         item.button?.setAccessibilityLabel(title)
+
         let menu = NSMenu()
+        menu.delegate = self
         menu.addItem(withTitle: "打开 \(title)", action: #selector(openFromMenu), keyEquivalent: "").target = self
+
         let shortcut = menu.addItem(withTitle: "全局快捷键", action: nil, keyEquivalent: "")
         let choices = NSMenu()
         for key in Shortcut.allCases {
             let option = choices.addItem(withTitle: key.label, action: #selector(changeShortcut(_:)), keyEquivalent: "")
             option.target = self
-            option.tag = key.rawValue
+            option.representedObject = key.rawValue
             shortcutItems.append(option)
         }
         shortcut.submenu = choices
-        let preferences = menu.addItem(withTitle: "记住关键词选择", action: #selector(toggleLearning(_:)), keyEquivalent: "")
-        preferences.target = self
-        preferences.state = rememberKeywords ? .on : .off
+
+        let learning = menu.addItem(withTitle: "记住关键词选择", action: #selector(toggleLearning(_:)), keyEquivalent: "")
+        learning.target = self
+        learning.state = rememberKeywords ? .on : .off
+
+        let launchAtLogin = menu.addItem(withTitle: "登录时打开", action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
+        launchAtLogin.target = self
+        launchAtLogin.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        launchAtLoginItem = launchAtLogin
+
+        let clear = menu.addItem(withTitle: "清除搜索记录", action: #selector(clearHistory), keyEquivalent: "")
+        clear.target = self
+
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 \(title)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
             .target = NSApp
         item.menu = menu
         statusItem = item
 
-        let saved = Shortcut(rawValue: UserDefaults.standard.integer(forKey: "shortcut")) ?? .optionSpace
-        if !hotKey.register(saved) { _ = hotKey.register(.optionShiftSpace) }
+        let saved: Shortcut
+        if let storedKey = UserDefaults.standard.string(forKey: "shortcutKey"),
+           let parsed = Shortcut(rawValue: storedKey) {
+            saved = parsed
+        } else if let legacyRaw = UserDefaults.standard.object(forKey: "shortcut") as? Int,
+                  let legacy = Shortcut(legacyRawValue: legacyRaw) {
+            saved = legacy
+        } else {
+            saved = .optionSpace
+        }
+        _ = hotKey.registerBestAvailable(preferred: saved)
         updateShortcutMenu()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        launchAtLoginItem?.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
     @objc private func openFromMenu() {
@@ -259,9 +382,10 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     @objc private func changeShortcut(_ sender: NSMenuItem) {
-        guard let key = Shortcut(rawValue: sender.tag) else { return }
+        guard let rawValue = sender.representedObject as? String,
+              let key = Shortcut(rawValue: rawValue) else { return }
         if hotKey.register(key) {
-            UserDefaults.standard.set(key.rawValue, forKey: "shortcut")
+            UserDefaults.standard.set(key.rawValue, forKey: "shortcutKey")
             updateShortcutMenu()
         } else {
             NSApp.activate()
@@ -274,16 +398,43 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func updateShortcutMenu() {
         for option in shortcutItems {
-            option.state = option.tag == hotKey.current?.rawValue ? .on : .off
+            let key = option.representedObject as? String
+            option.state = key == hotKey.current?.rawValue ? .on : .off
         }
-        statusItem?.button?.toolTip = hotKey.current.map { "\(title)（\($0.label)）" } ?? title
+        statusItem?.button?.toolTip = hotKey.current.map { "\(title)（\($0.label)）" }
+            ?? "\(title)（快捷键未注册，请在菜单中重选）"
     }
 
     @objc private func toggleLearning(_ sender: NSMenuItem) {
         let enabled = !rememberKeywords
         UserDefaults.standard.set(enabled, forKey: "rememberKeywords")
         sender.state = enabled ? .on : .off
-        if panel.isVisible { updateResults() }
+        if panel.isVisible { updateResults(preserveSelection: true) }
+    }
+
+    @objc private func toggleLaunchAtLogin(_ sender: NSMenuItem) {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+            } else {
+                try service.register()
+            }
+        } catch {
+            log.error("Unable to update launch at login: \(error.localizedDescription, privacy: .private)")
+            NSApp.activate()
+            let alert = NSAlert()
+            alert.messageText = "无法更新「登录时打开」"
+            alert.informativeText = "请确认 Lamp 已移入「应用程序」文件夹，或在系统设置中管理登录项。"
+            alert.runModal()
+        }
+        sender.state = service.status == .enabled ? .on : .off
+    }
+
+    @objc private func clearHistory() {
+        history.clear()
+        persistHistory()
+        if panel.isVisible { updateResults(preserveSelection: true) }
     }
 
     private func toggle() {
@@ -293,6 +444,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func present() {
         if !panel.isVisible {
             searchSession += 1
+            openingSession = nil
             field.stringValue = ""
             request = SearchRequest("")
             updateResults()
@@ -300,12 +452,26 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 let visible = screen.visibleFrame
                 let width = min(Self.panelWidth, visible.width - 32)
                 let top = visible.maxY - min(145, visible.height / 5)
-                panel.setFrame(NSRect(x: visible.midX - width / 2, y: top - Self.searchHeight,
-                                      width: width, height: Self.searchHeight), display: false)
+                panel.setFrame(
+                    NSRect(x: visible.midX - width / 2, y: top - Self.searchHeight,
+                           width: width, height: Self.searchHeight),
+                    display: false
+                )
             }
         }
         waitingForActivation = !NSApp.isActive
-        if waitingForActivation { NSApp.activate() }
+        activationTimeout?.cancel()
+        if waitingForActivation {
+            NSApp.activate()
+            activationTimeout = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self else { return }
+                self.waitingForActivation = false
+                self.activationTimeout = nil
+            }
+        } else {
+            activationTimeout = nil
+        }
         showKeyPanel()
         refreshApps()
     }
@@ -329,24 +495,34 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func dismiss() {
+        activationTimeout?.cancel()
+        activationTimeout = nil
         waitingForActivation = false
+        openingSession = nil
         guard panel.isVisible else { return }
         panel.makeFirstResponder(nil)
         panel.orderOut(nil)
     }
 
     private func refreshApps() {
-        if appLoad != nil || catalogTime.map({ Date.now.timeIntervalSince($0) < 20 }) == true { return }
-        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.bundleURL)
+        if appLoad != nil { return }
+        if !catalogDirty, let catalogTime, Date.now.timeIntervalSince(catalogTime) < 300 { return }
+        catalogDirty = false
+        let running = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap(\.bundleURL)
         let ownID = Bundle.main.bundleIdentifier
-        let scan = Task.detached(priority: .userInitiated) { AppCatalog.load(running: running, excluding: ownID) }
+        let scan = Task.detached(priority: .userInitiated) {
+            AppCatalog.load(running: running, excluding: ownID)
+        }
         appLoad = Task { [weak self] in
             let apps = await scan.value
             guard let self else { return }
             self.apps = apps
             self.catalogTime = .now
             self.appLoad = nil
-            if self.panel.isVisible { self.updateResults() }
+            self.catalogWatcher?.start()
+            if self.panel.isVisible { self.updateResults(preserveSelection: true) }
         }
     }
 
@@ -355,17 +531,32 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         updateResults()
     }
 
-    private func updateResults() {
+    private func updateResults(preserveSelection: Bool = false) {
+        let selectedID: String? = if preserveSelection, rows.indices.contains(table.selectedRow) {
+            rows[table.selectedRow].id
+        } else {
+            nil
+        }
+
         rows = Array(ranked(apps, for: request, history: history, rememberKeywords: rememberKeywords).prefix(30))
+        var titleCounts: [String: Int] = [:]
+        for entry in rows {
+            titleCounts[entry.title, default: 0] += 1
+        }
+        duplicateTitles = Set(titleCounts.compactMap { $0.value > 1 ? $0.key : nil })
+
         let emptyMessage: String?
-        if request.term.isEmpty || !rows.isEmpty {
+        if request.tokens.isEmpty || !rows.isEmpty {
             emptyMessage = nil
         } else {
             emptyMessage = catalogTime == nil ? "正在查找应用…" : "未找到匹配的应用"
         }
         table.reloadData()
         resizeResults(message: emptyMessage)
-        if !rows.isEmpty { selectRow(0) }
+        if !rows.isEmpty {
+            let targetRow = selectedID.flatMap { id in rows.firstIndex { $0.id == id } } ?? 0
+            selectRow(targetRow)
+        }
     }
 
     private func resizeResults(message text: String?) {
@@ -380,7 +571,11 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
         var frame = panel.frame
         guard frame.height != height else { return }
-        frame.origin.y = frame.maxY - height
+        var originY = frame.maxY - height
+        if let visible = (panel.screen ?? NSScreen.main)?.visibleFrame {
+            originY = max(visible.minY + 16, min(originY, visible.maxY - height))
+        }
+        frame.origin.y = originY
         frame.size.height = height
         panel.setFrame(frame, display: panel.isVisible)
     }
@@ -396,20 +591,78 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? ResultCell ?? ResultCell()
         cell.identifier = identifier
         let entry = rows[row]
-        let icon: NSImage
-        if let cached = icons.object(forKey: entry.url as NSURL) {
-            icon = cached
-        } else {
-            icon = NSWorkspace.shared.icon(forFile: entry.url.path)
-            icons.setObject(icon, forKey: entry.url as NSURL)
+        let cachedIcon = icons.object(forKey: entry.url as NSURL)
+        if cachedIcon == nil {
+            requestIcon(for: entry.url)
         }
-        cell.configure(name: entry.title, icon: icon)
+        let shortcut = row < 9 ? "⌘\(row + 1)" : nil
+        cell.configure(
+            name: entry.title,
+            detail: disambiguationDetail(for: entry),
+            shortcut: shortcut,
+            icon: cachedIcon,
+            url: entry.url
+        )
         return cell
+    }
+
+    private func disambiguationDetail(for entry: AppEntry) -> String? {
+        guard duplicateTitles.contains(entry.title) else { return nil }
+        let filename = entry.url.deletingPathExtension().lastPathComponent
+        let sameTitleRows = rows.filter { $0.title == entry.title }
+        let sameFilenameCount = sameTitleRows.count {
+            $0.url.deletingPathExtension().lastPathComponent == filename
+        }
+        if sameFilenameCount == 1 && filename != entry.title {
+            return filename
+        }
+        return (entry.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
+    }
+
+    private func requestIcon(for url: URL) {
+        guard icons.object(forKey: url as NSURL) == nil, inFlightIcons.insert(url).inserted else { return }
+        let path = url.path
+        iconQueue.async { [weak self] in
+            let rawIcon = NSWorkspace.shared.icon(forFile: path)
+            var rect = NSRect(x: 0, y: 0, width: 54, height: 54)
+            let cgImage = rawIcon.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+            let sendableImage = cgImage.map(SendableCGImage.init)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.inFlightIcons.remove(url)
+                let image: NSImage
+                if let cg = sendableImage?.image {
+                    image = NSImage(cgImage: cg, size: NSSize(width: 27, height: 27))
+                } else {
+                    image = NSWorkspace.shared.icon(forFile: path)
+                    image.size = NSSize(width: 27, height: 27)
+                }
+                self.icons.setObject(image, forKey: url as NSURL)
+                self.applyLoadedIcon(image, for: url)
+            }
+        }
+    }
+
+    private func applyLoadedIcon(_ image: NSImage, for url: URL) {
+        let visibleRows = table.rows(in: table.visibleRect)
+        guard visibleRows.length > 0 else { return }
+        for row in visibleRows.location..<(visibleRows.location + visibleRows.length) {
+            if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ResultCell,
+               cell.representedURL == url {
+                cell.updateIcon(image)
+            }
+        }
     }
 
     private func selectRow(_ index: Int) {
         table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
         table.scrollRowToVisible(index)
+    }
+
+    private func stepSelection(by delta: Int) {
+        guard !rows.isEmpty else { return }
+        let current = max(0, table.selectedRow)
+        selectRow((current + delta + rows.count) % rows.count)
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
@@ -418,60 +671,87 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         switch event.keyCode {
         case UInt16(kVK_Escape) where pressed.isEmpty:
             dismiss()
-        case UInt16(kVK_UpArrow) where pressed.isEmpty, UInt16(kVK_DownArrow) where pressed.isEmpty:
-            if !rows.isEmpty {
-                let step = event.keyCode == UInt16(kVK_UpArrow) ? -1 : 1
-                let current = max(0, table.selectedRow)
-                selectRow((current + step + rows.count) % rows.count)
-            }
+        case UInt16(kVK_UpArrow) where pressed.isEmpty,
+             UInt16(kVK_ANSI_P) where pressed == .control:
+            stepSelection(by: -1)
+        case UInt16(kVK_DownArrow) where pressed.isEmpty,
+             UInt16(kVK_ANSI_N) where pressed == .control:
+            stepSelection(by: 1)
+        case UInt16(kVK_Tab) where pressed.isEmpty || pressed == .shift:
+            stepSelection(by: pressed == .shift ? -1 : 1)
+        case UInt16(kVK_UpArrow) where pressed == .command:
+            if !rows.isEmpty { selectRow(0) }
+        case UInt16(kVK_DownArrow) where pressed == .command:
+            if !rows.isEmpty { selectRow(rows.count - 1) }
         case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
             guard pressed.isEmpty || pressed == .command else { return false }
             if !event.isARepeat { open(row: table.selectedRow, reveal: pressed == .command) }
         default:
+            if pressed == .command, let index = Self.quickOpenKeyCodes.firstIndex(of: event.keyCode) {
+                if !event.isARepeat { open(row: index, reveal: false) }
+                return true
+            }
             return false
         }
         return true
     }
 
     @objc private func openClickedResult() {
-        open(row: table.clickedRow, reveal: false)
+        let reveal = NSApp.currentEvent?.modifierFlags.contains(.command) == true
+        open(row: table.clickedRow, reveal: reveal)
     }
 
     private func open(row: Int, reveal: Bool) {
-        guard rows.indices.contains(row), !isOpening else { return }
+        guard rows.indices.contains(row) else { return }
         let entry = rows[row]
         let request = self.request
         guard FileManager.default.fileExists(atPath: entry.url.path) else {
+            catalogDirty = true
+            refreshApps()
             showFailure("找不到「\(entry.title)」")
             return
         }
         let workspace = NSWorkspace.shared
         if reveal {
-            didOpen(entry, request: request)
             dismiss()
             workspace.activateFileViewerSelecting([entry.url])
             return
         }
 
         let session = searchSession
-        isOpening = true
+        guard openingSession != session else { return }
+        openingSession = session
+        dismiss()
+
+        let remember = rememberKeywords
+        let logger = log
         workspace.openApplication(at: entry.url, configuration: .init()) { [weak self] _, error in
-            Task { @MainActor in
-                guard let self else { return }
-                self.isOpening = false
-                if error == nil { self.didOpen(entry, request: request) }
-                guard self.searchSession == session && self.panel.isVisible else { return }
-                if error == nil { self.dismiss() } else { self.showFailure("无法打开「\(entry.title)」") }
+            Task { @MainActor [weak self] in
+                if let error {
+                    logger.error("Unable to open \(entry.title, privacy: .public): \(error.localizedDescription, privacy: .private)")
+                    NSSound.beep()
+                    return
+                }
+                self?.didOpen(entry, request: request, rememberKeywords: remember)
             }
         }
     }
 
-    private func didOpen(_ entry: AppEntry, request: SearchRequest) {
+    private func didOpen(_ entry: AppEntry, request: SearchRequest, rememberKeywords: Bool) {
         history.record(entry.id, for: request, rememberKeywords: rememberKeywords)
-        do {
-            try history.save(to: historyURL)
-        } catch {
-            log.error("Unable to save search history: \(error.localizedDescription, privacy: .private)")
+        persistHistory()
+    }
+
+    private func persistHistory() {
+        let snapshot = history
+        let targetURL = historyURL
+        let logger = log
+        persistenceQueue.async {
+            do {
+                try snapshot.save(to: targetURL)
+            } catch {
+                logger.error("Unable to save search history: \(error.localizedDescription, privacy: .private)")
+            }
         }
     }
 
@@ -492,8 +772,37 @@ private final class SearchPanel: NSPanel {
     }
 }
 
+private final class PanelSurfaceView: NSVisualEffectView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBorderColor()
+    }
+
+    func updateBorderColor() {
+        wantsLayer = true
+        layer?.borderWidth = 1
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        }
+    }
+}
+
+private final class NonFocusingTableView: NSTableView {
+    override var acceptsFirstResponder: Bool { false }
+}
+
 private final class ResultRow: NSTableRowView {
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+
     override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
         let highlight = bounds.insetBy(dx: 3, dy: 2)
         NSColor.systemOrange.withAlphaComponent(0.15).setFill()
         NSBezierPath(roundedRect: highlight, xRadius: 8, yRadius: 8).fill()
@@ -506,23 +815,50 @@ private final class ResultRow: NSTableRowView {
 private final class ResultCell: NSTableCellView {
     private let icon = NSImageView()
     private let name = NSTextField(labelWithString: "")
+    private let detailLabel = NSTextField(labelWithString: "")
+    private let shortcutLabel = NSTextField(labelWithString: "")
+    private let spacer = NSView()
+    private(set) var representedURL: URL?
 
     init() {
         super.init(frame: .zero)
+
         name.font = .systemFont(ofSize: 15, weight: .medium)
         name.lineBreakMode = .byTruncatingTail
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let row = NSStackView(views: [icon, name])
+        name.setContentHuggingPriority(.defaultLow + 1, for: .horizontal)
+        name.setContentCompressionResistancePriority(.defaultLow + 1, for: .horizontal)
+
+        detailLabel.font = .systemFont(ofSize: 12)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.lineBreakMode = .byTruncatingMiddle
+        detailLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detailLabel.isHidden = true
+
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        shortcutLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        shortcutLabel.textColor = .tertiaryLabelColor
+        shortcutLabel.alignment = .right
+        shortcutLabel.setContentHuggingPriority(.required, for: .horizontal)
+        shortcutLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        shortcutLabel.isHidden = true
+
+        let row = NSStackView(views: [icon, name, detailLabel, spacer, shortcutLabel])
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 10
+        row.spacing = 8
+        row.setCustomSpacing(10, after: icon)
+        row.setCustomSpacing(6, after: name)
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
+
         imageView = icon
         textField = name
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 27),
             icon.heightAnchor.constraint(equalTo: icon.widthAnchor),
@@ -531,8 +867,17 @@ private final class ResultCell: NSTableCellView {
 
     required init?(coder: NSCoder) { nil }
 
-    func configure(name title: String, icon image: NSImage) {
+    func configure(name title: String, detail: String?, shortcut: String?, icon image: NSImage?, url: URL) {
+        representedURL = url
         icon.image = image
         name.stringValue = title
+        detailLabel.stringValue = detail ?? ""
+        detailLabel.isHidden = detail == nil
+        shortcutLabel.stringValue = shortcut ?? ""
+        shortcutLabel.isHidden = shortcut == nil
+    }
+
+    func updateIcon(_ image: NSImage) {
+        icon.image = image
     }
 }
