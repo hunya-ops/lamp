@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
   pull_request:
     branches:
       - main
@@ -14,7 +16,7 @@ permissions:
 
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   build:
@@ -54,3 +56,51 @@ jobs:
             dist/Lamp-macos-universal.zip
             dist/SHA256SUMS.txt
           retention-days: 30
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Lamp-macos-universal
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -la dist
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" dist/Lamp-macos-universal.zip dist/SHA256SUMS.txt --clobber
+            else
+              gh release create "$tag" dist/Lamp-macos-universal.zip dist/SHA256SUMS.txt \
+                --title "Lamp $tag" \
+                --generate-notes \
+                --latest
+            fi
+          else
+            notes=$(printf 'Commit: `%s`\n\n```\n%s\n```' "$GITHUB_SHA" "$(cat dist/SHA256SUMS.txt)")
+            if gh release view latest >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
+                -f sha="$GITHUB_SHA" \
+                -F force=true
+              gh release upload latest dist/Lamp-macos-universal.zip dist/SHA256SUMS.txt --clobber
+              gh release edit latest --title "Lamp Latest" --notes "$notes"
+            else
+              gh release create latest dist/Lamp-macos-universal.zip dist/SHA256SUMS.txt \
+                --target "$GITHUB_SHA" \
+                --title "Lamp Latest" \
+                --notes "$notes" \
+                --latest
+            fi
+          fi
