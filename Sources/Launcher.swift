@@ -52,10 +52,14 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private lazy var historyURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent(bundleID, isDirectory: true)
         .appendingPathComponent("usage.json")
-    private lazy var hotKey = GlobalHotKey { [weak self] in self?.toggle() }
+    private lazy var hotKey = GlobalHotKey(
+        onPress: { [weak self] in self?.toggle() },
+        onStatusChange: { [weak self] status in self?.handleHotKeyStatusChange(status) }
+    )
 
     private var statusItem: NSStatusItem?
-    private var shortcutItems: [NSMenuItem] = []
+    private var shortcutMenuItem: NSMenuItem?
+    private var shortcutRecorder: ShortcutRecorderWindowController?
     private var launchAtLoginItem: NSMenuItem?
     private var history = UsageHistory()
     private var apps: [AppEntry] = []
@@ -97,6 +101,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        hotKey.refreshPermissionIfNeeded()
         activationTimeout?.cancel()
         activationTimeout = nil
         guard waitingForActivation else { return }
@@ -105,6 +110,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        shortcutRecorder?.close()
         hotKey.uninstall()
         catalogWatcher?.stop()
         let center = NSWorkspace.shared.notificationCenter
@@ -138,10 +144,11 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
            let remember = legacyDefaults.object(forKey: "rememberKeywords") as? Bool {
             defaults.set(remember, forKey: "rememberKeywords")
         }
-        if defaults.string(forKey: "shortcutKey") == nil,
-           let raw = legacyDefaults.object(forKey: "shortcut") as? Int,
+        if defaults.data(forKey: Shortcut.defaultsKey) == nil,
+           defaults.string(forKey: Shortcut.legacyPresetDefaultsKey) == nil,
+           let raw = legacyDefaults.object(forKey: Shortcut.legacyIntDefaultsKey) as? Int,
            let mapped = Shortcut(legacyRawValue: raw) {
-            defaults.set(mapped.rawValue, forKey: "shortcutKey")
+            mapped.save(to: defaults)
         }
     }
 
@@ -330,15 +337,9 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         menu.delegate = self
         menu.addItem(withTitle: "打开 \(title)", action: #selector(openFromMenu), keyEquivalent: "").target = self
 
-        let shortcut = menu.addItem(withTitle: "全局快捷键", action: nil, keyEquivalent: "")
-        let choices = NSMenu()
-        for key in Shortcut.allCases {
-            let option = choices.addItem(withTitle: key.label, action: #selector(changeShortcut(_:)), keyEquivalent: "")
-            option.target = self
-            option.representedObject = key.rawValue
-            shortcutItems.append(option)
-        }
-        shortcut.submenu = choices
+        let shortcut = menu.addItem(withTitle: "快捷键…", action: #selector(openShortcutRecorderFromMenu), keyEquivalent: "")
+        shortcut.target = self
+        shortcutMenuItem = shortcut
 
         let learning = menu.addItem(withTitle: "记住关键词选择", action: #selector(toggleLearning(_:)), keyEquivalent: "")
         learning.target = self
@@ -358,21 +359,14 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         item.menu = menu
         statusItem = item
 
-        let saved: Shortcut
-        if let storedKey = UserDefaults.standard.string(forKey: "shortcutKey"),
-           let parsed = Shortcut(rawValue: storedKey) {
-            saved = parsed
-        } else if let legacyRaw = UserDefaults.standard.object(forKey: "shortcut") as? Int,
-                  let legacy = Shortcut(legacyRawValue: legacyRaw) {
-            saved = legacy
-        } else {
-            saved = .optionSpace
-        }
+        let saved = Shortcut.load(from: .standard)
         _ = hotKey.registerBestAvailable(preferred: saved)
         updateShortcutMenu()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        hotKey.refreshPermissionIfNeeded()
+        updateShortcutMenu()
         launchAtLoginItem?.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
@@ -381,28 +375,70 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         DispatchQueue.main.async { [weak self] in self?.present() }
     }
 
-    @objc private func changeShortcut(_ sender: NSMenuItem) {
-        guard let rawValue = sender.representedObject as? String,
-              let key = Shortcut(rawValue: rawValue) else { return }
-        if hotKey.register(key) {
-            UserDefaults.standard.set(key.rawValue, forKey: "shortcutKey")
-            updateShortcutMenu()
+    @objc private func openShortcutRecorderFromMenu() {
+        DispatchQueue.main.async { [weak self] in self?.openShortcutRecorder() }
+    }
+
+    private func openShortcutRecorder() {
+        dismiss()
+        let controller: ShortcutRecorderWindowController
+        if let existing = shortcutRecorder {
+            controller = existing
         } else {
-            NSApp.activate()
-            let alert = NSAlert()
-            alert.messageText = "无法使用 \(key.label)"
-            alert.informativeText = "请在系统设置的「键盘快捷键」中释放此组合键，或选用另一个快捷键。"
-            alert.runModal()
+            let created = ShortcutRecorderWindowController(
+                currentShortcut: hotKey.desired,
+                status: hotKey.status
+            )
+            created.onRecordingChanged = { [weak self] recording in
+                self?.hotKey.setSuspended(recording)
+            }
+            created.onSelectShortcut = { [weak self] shortcut in
+                self?.selectShortcut(shortcut) ?? .failed
+            }
+            created.onOpenInputMonitoringSettings = { [weak self] in
+                self?.openInputMonitoringSettings()
+            }
+            shortcutRecorder = created
+            controller = created
+        }
+        controller.update(current: hotKey.desired, status: hotKey.status)
+        NSApp.activate()
+        controller.show()
+    }
+
+    private func selectShortcut(_ shortcut: Shortcut) -> HotKeyStatus {
+        let status = hotKey.apply(shortcut, promptForPermission: true)
+        if status != .failed {
+            shortcut.save(to: .standard)
+        }
+        updateShortcutMenu()
+        return status
+    }
+
+    private func openInputMonitoringSettings() {
+        GlobalHotKey.requestInputMonitoringPermission()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
         }
     }
 
+    private func handleHotKeyStatusChange(_ status: HotKeyStatus) {
+        updateShortcutMenu()
+        shortcutRecorder?.update(current: hotKey.desired, status: status)
+    }
+
     private func updateShortcutMenu() {
-        for option in shortcutItems {
-            let key = option.representedObject as? String
-            option.state = key == hotKey.current?.rawValue ? .on : .off
+        switch hotKey.status {
+        case .active(let shortcut):
+            shortcutMenuItem?.title = "快捷键：\(shortcut.label)…"
+            statusItem?.button?.toolTip = "\(title)（\(shortcut.label)）"
+        case .needsInputMonitoring(let shortcut):
+            shortcutMenuItem?.title = "快捷键：\(shortcut.label)（待授权）…"
+            statusItem?.button?.toolTip = "\(title)（\(shortcut.label)，需要输入监控权限）"
+        case .failed:
+            shortcutMenuItem?.title = "快捷键：未设置…"
+            statusItem?.button?.toolTip = "\(title)（快捷键未注册，请在菜单中设置）"
         }
-        statusItem?.button?.toolTip = hotKey.current.map { "\(title)（\($0.label)）" }
-            ?? "\(title)（快捷键未注册，请在菜单中重选）"
     }
 
     @objc private func toggleLearning(_ sender: NSMenuItem) {
@@ -442,6 +478,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func present() {
+        shortcutRecorder?.close()
         if !panel.isVisible {
             searchSession += 1
             openingSession = nil

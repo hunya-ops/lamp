@@ -30,5 +30,7 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSInputMonitoringUsageDescription</key>
+    <string>Lamp 需要输入监控权限以响应双击修饰键快捷键。</string>
 </dict>
 </plist>
