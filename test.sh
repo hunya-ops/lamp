@@ -24,3 +24,12 @@ xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
     -o "$stage_dir/ShortcutTests"
 
 "$stage_dir/ShortcutTests"
+
+xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
+    -module-cache-path "$stage_dir/module-cache" \
+    -target "$machine_arch-apple-macosx14.0" \
+    "$project_dir/Sources/CrashLogger.swift" \
+    "$project_dir/Tests/CrashLoggerTests.swift" \
+    -o "$stage_dir/CrashLoggerTests"
+
+"$stage_dir/CrashLoggerTests"

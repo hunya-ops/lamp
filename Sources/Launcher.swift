@@ -7,11 +7,19 @@ import ServiceManagement
 enum LampApplication {
     @MainActor
     static func main() {
-        let app = NSApplication.shared
+        CrashLogger.install()
+        let app = LampNSApplication.shared
         let launcher = Launcher()
         app.delegate = launcher
         app.run()
         withExtendedLifetime(launcher) {}
+    }
+}
+
+private final class LampNSApplication: NSApplication {
+    override func reportException(_ exception: NSException) {
+        CrashLogger.recordException(exception, source: "NSApplication.reportException")
+        super.reportException(exception)
     }
 }
 
@@ -91,14 +99,17 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var waitingForActivation = false
     private var isDismissing = false
     private var isCommandHeld = false
+    private var searchSyncScheduled = false
     private lazy var searchFieldEditor: SearchFieldEditor = {
         let editor = SearchFieldEditor(frame: .zero)
         editor.isFieldEditor = true
         editor.isRichText = false
         editor.allowsUndo = true
+        // Opt into TextKit 1 to avoid macOS 14/15 TextKit 2 IME setMarkedText assertions.
+        _ = editor.layoutManager
         editor.insertionPointColor = LampTheme.accent
         editor.onTextChange = { [weak self] in
-            self?.syncSearchQuery()
+            self?.scheduleSearchQuerySync()
         }
         return editor
     }()
@@ -106,33 +117,51 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var rememberKeywords: Bool { UserDefaults.standard.object(forKey: "rememberKeywords") as? Bool ?? true }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        CrashLogger.recordBreadcrumb("applicationDidFinishLaunching")
         icons.countLimit = 256
         migrateLegacyDataIfNeeded()
         do {
             history = try UsageHistory.load(from: historyURL)
         } catch {
             log.error("Unable to load search history: \(error.localizedDescription, privacy: .private)")
+            CrashLogger.logDiagnostic("Unable to load search history: \(error.localizedDescription)")
             history = UsageHistory()
         }
         installEditMenu()
         configurePanel()
         configureStatusMenu()
         startObservingCatalog()
-        present()
+        DispatchQueue.main.async { [weak self] in
+            self?.present()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        present()
+        CrashLogger.recordBreadcrumb("applicationShouldHandleReopen(visible=\(hasVisibleWindows))")
+        DispatchQueue.main.async { [weak self] in
+            self?.present()
+        }
         return false
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         hotKey.refreshPermissionIfNeeded()
-        activationTimeout?.cancel()
-        activationTimeout = nil
-        guard waitingForActivation else { return }
-        waitingForActivation = false
-        showKeyPanel()
+        guard panel.isVisible else {
+            activationTimeout?.cancel()
+            activationTimeout = nil
+            waitingForActivation = false
+            return
+        }
+        if waitingForActivation || !panel.isKeyWindow {
+            showKeyPanel()
+        } else {
+            focusSearchField()
+        }
+        if panel.isKeyWindow {
+            activationTimeout?.cancel()
+            activationTimeout = nil
+            waitingForActivation = false
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -221,7 +250,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         panel.surfaceRectProvider = { [weak self] in self?.surface.frame ?? .zero }
         panel.onClickOutsideSurface = { [weak self] in self?.dismiss() }
 
-        let materialMask = makeMaterialMask(radius: Self.cornerRadius)
+        let materialMask = Self.makeMaterialMask(radius: Self.cornerRadius)
         let container = PanelContainerView()
         container.onLayout = { [weak self] in
             guard let self else { return }
@@ -329,17 +358,16 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         panel.initialFirstResponder = field
     }
 
-    private func makeMaterialMask(radius: CGFloat) -> NSImage {
+    private nonisolated static func makeMaterialMask(radius: CGFloat) -> NSImage {
         let inset = ceil(radius * 1.6)
         let side = 2 * inset + 1
-        let maskLayer = CALayer()
-        maskLayer.frame = CGRect(x: 0, y: 0, width: side, height: side)
-        maskLayer.backgroundColor = NSColor.black.cgColor
-        maskLayer.cornerRadius = radius
-        maskLayer.cornerCurve = .continuous
-
         let mask = NSImage(size: NSSize(width: side, height: side), flipped: false) { _ in
             guard let cgContext = NSGraphicsContext.current?.cgContext else { return false }
+            let maskLayer = CALayer()
+            maskLayer.frame = CGRect(x: 0, y: 0, width: side, height: side)
+            maskLayer.backgroundColor = CGColor(gray: 0, alpha: 1)
+            maskLayer.cornerRadius = radius
+            maskLayer.cornerCurve = .continuous
             maskLayer.render(in: cgContext)
             return true
         }
@@ -419,6 +447,9 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let clear = menu.addItem(withTitle: "清除搜索记录", action: #selector(clearHistory), keyEquivalent: "")
         clear.target = self
 
+        let logs = menu.addItem(withTitle: "打开日志目录", action: #selector(openLogsFolder), keyEquivalent: "")
+        logs.target = self
+
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 \(title)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
             .target = NSApp
@@ -452,6 +483,16 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         DispatchQueue.main.async { [weak self] in self?.openShortcutRecorder() }
     }
 
+    @objc private func openLogsFolder() {
+        let directory = CrashLogger.logsDirectory
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let latestCrash = CrashLogger.latestCrashLog(in: directory) {
+            NSWorkspace.shared.activateFileViewerSelecting([latestCrash])
+        } else {
+            NSWorkspace.shared.open(directory)
+        }
+    }
+
     private func openShortcutRecorder() {
         dismiss()
         let controller: ShortcutRecorderWindowController
@@ -475,7 +516,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             controller = created
         }
         controller.update(current: hotKey.desired, status: hotKey.status)
-        NSApp.activate()
+        activateApp()
         controller.show()
     }
 
@@ -496,6 +537,14 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func handleHotKeyStatusChange(_ status: HotKeyStatus) {
+        switch status {
+        case .active(let shortcut):
+            CrashLogger.recordBreadcrumb("hotKeyStatus=active(\(shortcut.label))")
+        case .needsInputMonitoring(let shortcut):
+            CrashLogger.logDiagnostic("HotKey needs Input Monitoring: \(shortcut.label)")
+        case .failed:
+            CrashLogger.logDiagnostic("HotKey registration failed")
+        }
         updateShortcutMenu()
         shortcutRecorder?.update(current: hotKey.desired, status: status)
     }
@@ -534,7 +583,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
         } catch {
             log.error("Unable to update launch at login: \(error.localizedDescription, privacy: .private)")
-            NSApp.activate()
+            CrashLogger.logDiagnostic("Unable to update launch at login: \(error.localizedDescription)")
+            activateApp()
             let alert = NSAlert()
             alert.messageText = "无法更新「登录时打开」"
             alert.informativeText = "请确认 Lamp 已移入「应用程序」文件夹，或在系统设置中管理登录项。"
@@ -560,6 +610,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         if !panel.isVisible {
             searchSession += 1
             openingSession = nil
+            searchSyncScheduled = false
             table.clearHover()
             field.stringValue = ""
             request = SearchRequest("")
@@ -578,21 +629,55 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
             shadowView.needsDisplay = true
         }
-        waitingForActivation = !NSApp.isActive
+        let session = searchSession
+        waitingForActivation = !NSApp.isActive || !panel.isKeyWindow
+        CrashLogger.recordBreadcrumb("present(session=\(session), appActive=\(NSApp.isActive), panelKey=\(panel.isKeyWindow))")
         activationTimeout?.cancel()
+        activateApp()
+        showKeyPanel()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.panel.isVisible, self.searchSession == session else { return }
+            if !NSApp.isActive || !self.panel.isKeyWindow {
+                self.activateApp()
+                self.panel.makeKeyAndOrderFront(nil)
+            }
+            self.focusSearchField()
+        }
         if waitingForActivation {
-            NSApp.activate()
             activationTimeout = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(350))
+                for delay in [50, 90, 140] {
+                    try? await Task.sleep(for: .milliseconds(delay))
+                    guard !Task.isCancelled, let self, self.panel.isVisible, self.searchSession == session else {
+                        return
+                    }
+                    if NSApp.isActive && self.panel.isKeyWindow {
+                        self.focusSearchField()
+                        self.waitingForActivation = false
+                        self.activationTimeout = nil
+                        return
+                    }
+                    self.activateApp()
+                    self.showKeyPanel()
+                }
+                try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled, let self else { return }
                 self.waitingForActivation = false
                 self.activationTimeout = nil
+                if self.panel.isVisible, !NSApp.isActive || !self.panel.isKeyWindow {
+                    CrashLogger.logDiagnostic(
+                        "Panel not key after activation retries (active=\(NSApp.isActive), key=\(self.panel.isKeyWindow), firstResponder=\(String(describing: self.panel.firstResponder)))"
+                    )
+                }
             }
         } else {
             activationTimeout = nil
         }
-        showKeyPanel()
         refreshApps()
+    }
+
+    private func activateApp() {
+        NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func panelFrame(forSurfaceRect surfaceRect: NSRect) -> NSRect {
@@ -614,18 +699,27 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func showKeyPanel() {
+        panel.layoutIfNeeded()
+        panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
         focusSearchField()
     }
 
     private func focusSearchField() {
-        if let editor = field.currentEditor() as? NSTextView {
+        guard panel.isVisible else { return }
+        if let editor = field.currentEditor() as? NSTextView, panel.firstResponder === editor {
             editor.insertionPointColor = LampTheme.accent
-            if panel.firstResponder === editor { return }
+            if panel.isKeyWindow {
+                editor.updateInsertionPointStateAndRestartTimer(true)
+            }
+            return
         }
-        panel.makeFirstResponder(field)
+        _ = panel.makeFirstResponder(field)
         if let editor = field.currentEditor() as? NSTextView {
             editor.insertionPointColor = LampTheme.accent
+            if panel.isKeyWindow {
+                editor.updateInsertionPointStateAndRestartTimer(true)
+            }
         }
     }
 
@@ -640,11 +734,17 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        activationTimeout?.cancel()
+        activationTimeout = nil
+        waitingForActivation = false
         focusSearchField()
         syncCommandModifierState()
+        let focused = panel.firstResponder === field.currentEditor()
+        CrashLogger.recordBreadcrumb("windowDidBecomeKey(editorFocused=\(focused))")
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        CrashLogger.recordBreadcrumb("windowDidResignKey(waiting=\(waitingForActivation))")
         if !waitingForActivation { dismiss() }
     }
 
@@ -653,9 +753,11 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         activationTimeout = nil
         waitingForActivation = false
         openingSession = nil
+        searchSyncScheduled = false
         setCommandHeld(false)
         table.clearHover()
         guard panel.isVisible else { return }
+        CrashLogger.recordBreadcrumb("dismiss")
         isDismissing = true
         defer { isDismissing = false }
         if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() {
@@ -722,10 +824,13 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func updateVisibleRunningIndicators() {
+        guard table.numberOfColumns > 0, table.numberOfRows > 0 else { return }
         let visibleRows = table.rows(in: table.visibleRect)
         guard visibleRows.length > 0 else { return }
         for row in visibleRows.location..<(visibleRows.location + visibleRows.length) {
-            guard rows.indices.contains(row),
+            guard row >= 0,
+                  row < table.numberOfRows,
+                  rows.indices.contains(row),
                   let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ResultCell else {
                 continue
             }
@@ -734,20 +839,42 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func controlTextDidChange(_ notification: Notification) {
+        scheduleSearchQuerySync()
+    }
+
+    private func scheduleSearchQuerySync() {
+        guard panel.isVisible, !isDismissing, !searchSyncScheduled else { return }
+        searchSyncScheduled = true
+        let session = searchSession
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.searchSyncScheduled, self.searchSession == session else { return }
+            self.searchSyncScheduled = false
+            self.syncSearchQuery()
+        }
+    }
+
+    private func flushScheduledSearchQuerySync() {
+        guard searchSyncScheduled else { return }
+        searchSyncScheduled = false
         syncSearchQuery()
     }
 
     private func syncSearchQuery() {
         guard panel.isVisible, !isDismissing else { return }
         let nextRequest: SearchRequest
+        let markedLength: Int
         if let editor = field.currentEditor() as? NSTextView {
-            nextRequest = SearchRequest(editor.string, markedRange: editor.markedRange())
+            let marked = editor.markedRange()
+            markedLength = marked.location == NSNotFound ? 0 : marked.length
+            nextRequest = SearchRequest(editor.string, markedRange: marked)
         } else {
+            markedLength = 0
             nextRequest = SearchRequest(field.stringValue)
         }
         guard nextRequest != request else { return }
         request = nextRequest
         updateResults()
+        CrashLogger.recordBreadcrumb("syncSearchQuery(len=\(nextRequest.term.count), marked=\(markedLength), rows=\(rows.count))")
     }
 
     private func updateResults(preserveSelection: Bool = false) {
@@ -810,6 +937,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard rows.indices.contains(row) else { return nil }
         let identifier = NSUserInterfaceItemIdentifier("resultCell")
         let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? ResultCell ?? ResultCell()
         cell.identifier = identifier
@@ -872,9 +1000,11 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func applyLoadedIcon(_ image: NSImage, for url: URL) {
+        guard table.numberOfColumns > 0, table.numberOfRows > 0 else { return }
         let visibleRows = table.rows(in: table.visibleRect)
         guard visibleRows.length > 0 else { return }
         for row in visibleRows.location..<(visibleRows.location + visibleRows.length) {
+            guard row >= 0, row < table.numberOfRows else { continue }
             if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ResultCell,
                cell.representedURL == url {
                 cell.updateIcon(image)
@@ -883,6 +1013,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func selectRow(_ index: Int) {
+        guard index >= 0, index < rows.count, index < table.numberOfRows else { return }
         table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
         table.scrollRowToVisible(index)
     }
@@ -894,6 +1025,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
+        flushScheduledSearchQuerySync()
         let pressed = event.modifierFlags.intersection(modifiers)
         if pressed == .command {
             if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
@@ -939,6 +1071,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         guard rows.indices.contains(row) else { return }
         let entry = rows[row]
         let request = self.request
+        CrashLogger.recordBreadcrumb("open(row=\(row), reveal=\(reveal), rows=\(rows.count))")
         guard FileManager.default.fileExists(atPath: entry.url.path) else {
             catalogDirty = true
             refreshApps()
@@ -959,15 +1092,27 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
         let remember = rememberKeywords
         let logger = log
-        workspace.openApplication(at: entry.url, configuration: .init()) { [weak self] _, error in
+        Self.openApplication(at: entry.url) { [weak self] error in
             Task { @MainActor [weak self] in
                 if let error {
-                    logger.error("Unable to open \(entry.title, privacy: .public): \(error.localizedDescription, privacy: .private)")
+                    let description = error.localizedDescription
+                    logger.error("Unable to open \(entry.title, privacy: .public): \(description, privacy: .private)")
+                    CrashLogger.logDiagnostic("Unable to open app (\(entry.id)): \(description)")
                     NSSound.beep()
                     return
                 }
+                CrashLogger.recordBreadcrumb("openSucceeded(\(entry.id))")
                 self?.didOpen(entry, request: request, rememberKeywords: remember)
             }
+        }
+    }
+
+    private nonisolated static func openApplication(
+        at url: URL,
+        completion: @escaping @Sendable ((any Error)?) -> Void
+    ) {
+        NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, error in
+            completion(error)
         }
     }
 
@@ -984,7 +1129,9 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             do {
                 try snapshot.save(to: targetURL)
             } catch {
-                logger.error("Unable to save search history: \(error.localizedDescription, privacy: .private)")
+                let description = error.localizedDescription
+                logger.error("Unable to save search history: \(description, privacy: .private)")
+                CrashLogger.logDiagnostic("Unable to save search history: \(description)")
             }
         }
     }
@@ -1000,9 +1147,11 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func setCommandHeld(_ held: Bool) {
         guard held != isCommandHeld else { return }
         isCommandHeld = held
+        guard table.numberOfColumns > 0, table.numberOfRows > 0 else { return }
         let visibleRows = table.rows(in: table.visibleRect)
         guard visibleRows.length > 0 else { return }
         for row in visibleRows.location..<(visibleRows.location + visibleRows.length) {
+            guard row >= 0, row < table.numberOfRows else { continue }
             if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ResultCell {
                 cell.setCommandHeld(held)
             }
@@ -1054,6 +1203,7 @@ private final class SearchPanel: NSPanel {
     var onClickOutsideSurface: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
@@ -1265,7 +1415,9 @@ private final class ResultRow: NSTableRowView {
         didSet {
             if oldValue != isSelected {
                 needsDisplay = true
-                (view(atColumn: 0) as? ResultCell)?.setSelected(isSelected)
+                if numberOfColumns > 0, let cell = view(atColumn: 0) as? ResultCell {
+                    cell.setSelected(isSelected)
+                }
             }
         }
     }
