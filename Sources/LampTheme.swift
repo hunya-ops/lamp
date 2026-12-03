@@ -47,6 +47,18 @@ enum LampTheme {
             : NSColor.black.withAlphaComponent(0.08)
     }
 
+    static let calculatorBadgeFill = NSColor(name: nil) { appearance in
+        appearance.isDark
+            ? NSColor(srgbRed: 1.0, green: 0.78, blue: 0.45, alpha: 0.16)
+            : NSColor(srgbRed: 0.85, green: 0.47, blue: 0.02, alpha: 0.12)
+    }
+
+    static let calculatorBadgeBorder = NSColor(name: nil) { appearance in
+        appearance.isDark
+            ? NSColor(srgbRed: 0.96, green: 0.72, blue: 0.34, alpha: 0.32)
+            : NSColor(srgbRed: 0.85, green: 0.47, blue: 0.02, alpha: 0.26)
+    }
+
     static let panelBorder = NSColor(name: nil) { appearance in
         appearance.isDark
             ? NSColor.white.withAlphaComponent(0.14)

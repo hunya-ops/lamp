@@ -44,6 +44,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         NSMenuItemValidation {
     private static let panelWidth: CGFloat = 560
     private static let searchHeight: CGFloat = 64
+    private static let calculatorRowHeight: CGFloat = 68
     private static let appRowHeight: CGFloat = 44
     private static let sectionHeaderHeight: CGFloat = 26
     private static let separatedSectionHeaderHeight: CGFloat = 36
@@ -57,7 +58,13 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private enum TableItem {
         case sectionHeader(title: String, showsTopDivider: Bool)
-        case app(entry: AppEntry, highlight: MatchHighlight, appIndex: Int)
+        case calculator(CalculatorResult, quickIndex: Int)
+        case app(entry: AppEntry, highlight: MatchHighlight, quickIndex: Int)
+    }
+
+    private enum SelectedRowIdentity: Equatable {
+        case calculator
+        case app(String)
     }
     private static let legacyBundleID = "local.frequent-search"
     private static let quickOpenKeyCodes: [UInt16] = [
@@ -119,6 +126,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var inFlightIcons = Set<URL>()
     private var appLoad: Task<Void, Never>?
     private var activationTimeout: Task<Void, Never>?
+    private var copyFeedbackTask: Task<Void, Never>?
     private var catalogWatcher: AppCatalogWatcher?
     private var workspaceObservers: [any NSObjectProtocol] = []
     private var catalogDirty = true
@@ -195,6 +203,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
         shortcutRecorder?.close()
         hotKey.uninstall()
         catalogWatcher?.stop()
@@ -306,8 +316,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         glyph.contentTintColor = LampTheme.badgeGlyph
         badge.addSubview(glyph)
 
-        field.placeholderString = "搜索应用"
-        field.setAccessibilityLabel("搜索应用")
+        field.placeholderString = "搜索应用或计算"
+        field.setAccessibilityLabel("搜索应用或计算")
         field.delegate = self
         field.font = .systemFont(ofSize: 24, weight: .regular)
         field.usesSingleLineMode = true
@@ -423,7 +433,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         table.target = self
         table.action = #selector(openClickedResult)
         table.canHoverRow = { [weak self] row in self?.isSelectableRow(row) ?? false }
-        table.setAccessibilityLabel("应用搜索结果")
+        table.setAccessibilityLabel("搜索结果")
 
         scroll.automaticallyAdjustsContentInsets = false
         scroll.contentInsets = Self.zeroEdgeInsets
@@ -644,6 +654,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             searchSession += 1
             openingSession = nil
             searchSyncScheduled = false
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
             table.clearHover()
             field.stringValue = ""
             request = SearchRequest("")
@@ -772,6 +784,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func dismiss() {
         activationTimeout?.cancel()
         activationTimeout = nil
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
         waitingForActivation = false
         openingSession = nil
         searchSyncScheduled = false
@@ -911,17 +925,15 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             nextRequest = SearchRequest(field.stringValue)
         }
         guard nextRequest != request else { return }
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
         request = nextRequest
         updateResults()
         CrashLogger.recordBreadcrumb("syncSearchQuery(len=\(nextRequest.term.count), marked=\(markedLength), rows=\(displayedApps.count))")
     }
 
     private func updateResults(preserveSelection: Bool = false, repositionOnScreen: Bool = false) {
-        let selectedID: String? = if preserveSelection {
-            appEntry(atTableRow: table.selectedRow)?.id
-        } else {
-            nil
-        }
+        let selectedIdentity = preserveSelection ? selectedRowIdentity(atTableRow: table.selectedRow) : nil
 
         let emptyMessage: String?
         if request.tokens.isEmpty {
@@ -936,14 +948,14 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if !recommendations.frequent.isEmpty {
                 items.append(.sectionHeader(title: "高频应用", showsTopDivider: false))
                 for entry in recommendations.frequent {
-                    items.append(.app(entry: entry, highlight: .empty, appIndex: flatApps.count))
+                    items.append(.app(entry: entry, highlight: .empty, quickIndex: flatApps.count))
                     flatApps.append(entry)
                 }
             }
             if !recommendations.defaults.isEmpty {
                 items.append(.sectionHeader(title: "推荐应用", showsTopDivider: !recommendations.frequent.isEmpty))
                 for entry in recommendations.defaults {
-                    items.append(.app(entry: entry, highlight: .empty, appIndex: flatApps.count))
+                    items.append(.app(entry: entry, highlight: .empty, quickIndex: flatApps.count))
                     flatApps.append(entry)
                 }
             }
@@ -951,12 +963,26 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             tableItems = items
             emptyMessage = nil
         } else {
+            let calcResult = Calculator.evaluate(request.term)
             let matches = Array(ranked(apps, for: request, history: history, rememberKeywords: rememberKeywords).prefix(30))
-            displayedApps = matches
-            tableItems = matches.enumerated().map { index, entry in
-                .app(entry: entry, highlight: entry.matchHighlight(for: request), appIndex: index)
+            var items: [TableItem] = []
+            var nextQuickIndex = 0
+            if let calcResult {
+                items.append(.calculator(calcResult, quickIndex: nextQuickIndex))
+                nextQuickIndex += 1
+                if !matches.isEmpty {
+                    items.append(.sectionHeader(title: "应用", showsTopDivider: true))
+                }
             }
-            emptyMessage = matches.isEmpty ? (catalogTime == nil ? "正在查找应用…" : "未找到匹配的应用") : nil
+            for entry in matches {
+                items.append(.app(entry: entry, highlight: entry.matchHighlight(for: request), quickIndex: nextQuickIndex))
+                nextQuickIndex += 1
+            }
+            displayedApps = matches
+            tableItems = items
+            emptyMessage = (calcResult == nil && matches.isEmpty)
+                ? (catalogTime == nil ? "正在查找应用…" : "未找到匹配的应用")
+                : nil
         }
 
         var titleCounts: [String: Int] = [:]
@@ -967,13 +993,15 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
         table.reloadData()
         resizeResults(message: emptyMessage, repositionOnScreen: repositionOnScreen)
-        if let targetRow = selectedID.flatMap({ tableRowIndex(forAppID: $0) }) ?? firstSelectableTableRow() {
+        if let targetRow = selectedIdentity.flatMap({ tableRowIndex(for: $0) }) ?? firstSelectableTableRow() {
             selectTableRow(targetRow)
         }
     }
 
     private func height(for item: TableItem) -> CGFloat {
         switch item {
+        case .calculator:
+            return Self.calculatorRowHeight
         case .app:
             return Self.appRowHeight
         case .sectionHeader(_, let showsTopDivider):
@@ -984,14 +1012,19 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func computeResultsHeight() -> CGFloat {
         guard !tableItems.isEmpty else { return 0 }
         var totalHeight: CGFloat = 0
-        var visibleApps = 0
+        var visibleSlots = 0
         for item in tableItems {
             totalHeight += height(for: item) + table.intercellSpacing.height
-            if case .app = item {
-                visibleApps += 1
-                if visibleApps == Self.maxVisibleAppRows {
-                    break
-                }
+            switch item {
+            case .calculator:
+                visibleSlots += 2
+            case .app:
+                visibleSlots += 1
+            case .sectionHeader:
+                break
+            }
+            if visibleSlots >= Self.maxVisibleAppRows {
+                break
             }
         }
         return totalHeight + Self.resultsContentInsets.top + Self.resultsContentInsets.bottom
@@ -1095,8 +1128,10 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func isSelectableRow(_ row: Int) -> Bool {
         guard tableItems.indices.contains(row) else { return false }
-        if case .app = tableItems[row] { return true }
-        return false
+        switch tableItems[row] {
+        case .calculator, .app: return true
+        case .sectionHeader: return false
+        }
     }
 
     private func appEntry(atTableRow row: Int) -> AppEntry? {
@@ -1105,10 +1140,33 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         return nil
     }
 
-    private func tableRowIndex(forAppID id: String) -> Int? {
+    private func selectedRowIdentity(atTableRow row: Int) -> SelectedRowIdentity? {
+        guard tableItems.indices.contains(row) else { return nil }
+        switch tableItems[row] {
+        case .calculator: return .calculator
+        case .app(let entry, _, _): return .app(entry.id)
+        case .sectionHeader: return nil
+        }
+    }
+
+    private func tableRowIndex(for identity: SelectedRowIdentity) -> Int? {
         tableItems.firstIndex { item in
-            if case .app(let entry, _, _) = item { return entry.id == id }
-            return false
+            switch (identity, item) {
+            case (.calculator, .calculator): true
+            case (.app(let id), .app(let entry, _, _)): entry.id == id
+            default: false
+            }
+        }
+    }
+
+    private func tableRowIndex(forQuickIndex quickIndex: Int) -> Int? {
+        tableItems.firstIndex { item in
+            switch item {
+            case .calculator(_, let index), .app(_, _, let index):
+                index == quickIndex
+            case .sectionHeader:
+                false
+            }
         }
     }
 
@@ -1150,7 +1208,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         switch tableItems[row] {
         case .sectionHeader:
             return SectionHeaderRow()
-        case .app:
+        case .calculator, .app:
             return ResultRow()
         }
     }
@@ -1165,7 +1223,19 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             cell.identifier = identifier
             cell.configure(title: title, showsTopDivider: showsTopDivider)
             return cell
-        case .app(let entry, let highlight, let appIndex):
+        case .calculator(let result, let quickIndex):
+            let identifier = NSUserInterfaceItemIdentifier("calculatorCell")
+            let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? CalculatorCell
+                ?? CalculatorCell()
+            cell.identifier = identifier
+            cell.configure(
+                result: result,
+                rowIndex: quickIndex,
+                isSelected: tableView.isRowSelected(row),
+                isCommandHeld: isCommandHeld
+            )
+            return cell
+        case .app(let entry, let highlight, let quickIndex):
             let identifier = NSUserInterfaceItemIdentifier("resultCell")
             let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? ResultCell ?? ResultCell()
             cell.identifier = identifier
@@ -1178,7 +1248,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 name: entry.title,
                 highlight: highlight,
                 detail: disambiguationDetail(for: entry),
-                rowIndex: appIndex,
+                rowIndex: quickIndex,
                 isSelected: tableView.isRowSelected(row),
                 isCommandHeld: isCommandHeld,
                 isRunning: isRunning,
@@ -1265,11 +1335,25 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let pressed = event.modifierFlags.intersection(modifiers)
         if pressed == .command {
             if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
-                if !event.isARepeat { open(tableRow: table.selectedRow, reveal: true) }
+                if !event.isARepeat { activate(tableRow: table.selectedRow, alternate: true) }
                 return true
             }
             if let index = Self.quickOpenKeyCodes.firstIndex(of: event.keyCode) {
-                if !event.isARepeat { open(appIndex: index, reveal: false) }
+                if !event.isARepeat { activate(quickIndex: index, alternate: false) }
+                return true
+            }
+            let hasTextSelectionOrMarked: Bool = if let editor = field.currentEditor() as? NSTextView {
+                editor.hasMarkedText() || editor.selectedRange().length > 0
+            } else {
+                false
+            }
+            if event.keyCode == UInt16(kVK_ANSI_C),
+               !hasTextSelectionOrMarked,
+               tableItems.indices.contains(table.selectedRow),
+               case .calculator(let result, _) = tableItems[table.selectedRow] {
+                if !event.isARepeat {
+                    copyCalculatorResult(result, dismissAfterCopy: false)
+                }
                 return true
             }
         }
@@ -1291,7 +1375,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if let last = lastSelectableTableRow() { selectTableRow(last) }
         case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
             guard pressed.isEmpty else { return false }
-            if !event.isARepeat { open(tableRow: table.selectedRow, reveal: false) }
+            if !event.isARepeat { activate(tableRow: table.selectedRow, alternate: false) }
         default:
             return false
         }
@@ -1299,18 +1383,85 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     @objc private func openClickedResult() {
-        let reveal = NSApp.currentEvent?.modifierFlags.contains(.command) == true
-        open(tableRow: table.clickedRow, reveal: reveal)
+        let alternate = NSApp.currentEvent?.modifierFlags.contains(.command) == true
+        activate(tableRow: table.clickedRow, alternate: alternate)
     }
 
-    private func open(tableRow: Int, reveal: Bool) {
-        guard let entry = appEntry(atTableRow: tableRow) else { return }
-        open(entry: entry, reveal: reveal, rowDescription: "tableRow=\(tableRow)")
+    private func activate(tableRow: Int, alternate: Bool) {
+        guard tableItems.indices.contains(tableRow) else { return }
+        switch tableItems[tableRow] {
+        case .calculator(let result, _):
+            if alternate {
+                continueCalculating(with: result)
+            } else {
+                copyCalculatorResult(result, dismissAfterCopy: true)
+            }
+        case .app(let entry, _, _):
+            open(entry: entry, reveal: alternate, rowDescription: "tableRow=\(tableRow)")
+        case .sectionHeader:
+            break
+        }
     }
 
-    private func open(appIndex: Int, reveal: Bool) {
-        guard displayedApps.indices.contains(appIndex) else { return }
-        open(entry: displayedApps[appIndex], reveal: reveal, rowDescription: "appIndex=\(appIndex)")
+    private func activate(quickIndex: Int, alternate: Bool) {
+        guard let row = tableRowIndex(forQuickIndex: quickIndex) else { return }
+        activate(tableRow: row, alternate: alternate)
+    }
+
+    private func copyCalculatorResult(_ result: CalculatorResult, dismissAfterCopy: Bool) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(result.copyValue, forType: .string)
+        CrashLogger.recordBreadcrumb("calculatorCopy(dismiss=\(dismissAfterCopy))")
+        if dismissAfterCopy {
+            dismiss()
+            return
+        }
+        showCalculatorCopiedFeedback()
+    }
+
+    private func showCalculatorCopiedFeedback() {
+        copyFeedbackTask?.cancel()
+        setCalculatorCopiedFeedback(true)
+        let session = searchSession
+        copyFeedbackTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled, let self, self.panel.isVisible, self.searchSession == session else { return }
+            self.setCalculatorCopiedFeedback(false)
+            self.copyFeedbackTask = nil
+        }
+    }
+
+    private func setCalculatorCopiedFeedback(_ copied: Bool) {
+        guard table.numberOfColumns > 0, table.numberOfRows > 0 else { return }
+        for row in tableItems.indices {
+            if case .calculator = tableItems[row],
+               let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? CalculatorCell {
+                cell.setCopiedFeedback(copied)
+            }
+        }
+    }
+
+    private func continueCalculating(with result: CalculatorResult) {
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
+        if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() {
+            editor.inputContext?.discardMarkedText()
+            if editor.hasMarkedText() {
+                editor.unmarkText()
+            }
+        }
+        let nextText = "=\(result.copyValue)"
+        field.stringValue = nextText
+        focusSearchField()
+        if let editor = field.currentEditor() as? NSTextView {
+            editor.string = nextText
+            let endLocation = (nextText as NSString).length
+            editor.setSelectedRange(NSRange(location: endLocation, length: 0))
+        }
+        searchSyncScheduled = false
+        syncSearchQuery()
+        CrashLogger.recordBreadcrumb("calculatorContinue")
     }
 
     private func open(entry: AppEntry, reveal: Bool, rowDescription: String) {
@@ -1396,7 +1547,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         guard visibleRows.length > 0 else { return }
         for row in visibleRows.location..<(visibleRows.location + visibleRows.length) {
             guard row >= 0, row < table.numberOfRows else { continue }
-            if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ResultCell {
+            if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? any SelectableResultCell {
                 cell.setCommandHeld(held)
             }
         }
@@ -1700,6 +1851,12 @@ private final class SectionHeaderCell: NSTableCellView {
     }
 }
 
+@MainActor
+private protocol SelectableResultCell: AnyObject {
+    func setSelected(_ selected: Bool)
+    func setCommandHeld(_ held: Bool)
+}
+
 private final class ResultRow: NSTableRowView {
     var isHovered = false {
         didSet {
@@ -1713,7 +1870,7 @@ private final class ResultRow: NSTableRowView {
         didSet {
             if oldValue != isSelected {
                 needsDisplay = true
-                if numberOfColumns > 0, let cell = view(atColumn: 0) as? ResultCell {
+                if numberOfColumns > 0, let cell = view(atColumn: 0) as? any SelectableResultCell {
                     cell.setSelected(isSelected)
                 }
             }
@@ -1739,12 +1896,13 @@ private final class ResultRow: NSTableRowView {
         LampTheme.selectionFill.setFill()
         NSBezierPath(roundedRect: highlight, xRadius: 9, yRadius: 9).fill()
         LampTheme.accent.setFill()
-        let marker = NSRect(x: highlight.minX + 3, y: highlight.midY - 8, width: 2.5, height: 16)
+        let markerHeight = min(24, max(16, highlight.height * 0.40))
+        let marker = NSRect(x: highlight.minX + 3, y: highlight.midY - markerHeight / 2, width: 2.5, height: markerHeight)
         NSBezierPath(roundedRect: marker, xRadius: 1.25, yRadius: 1.25).fill()
     }
 }
 
-private final class ResultCell: NSTableCellView {
+private final class ResultCell: NSTableCellView, SelectableResultCell {
     private static let titleParagraphStyle: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
@@ -1983,6 +2141,183 @@ private final class ResultCell: NSTableCellView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             iconPlaceholder.layer?.backgroundColor = LampTheme.iconPlaceholderFill.cgColor
             runningDot.layer?.backgroundColor = LampTheme.runningDot.cgColor
+        }
+    }
+}
+
+private final class CalculatorCell: NSTableCellView, SelectableResultCell {
+    private let badgeView = NSView()
+    private let badgeSymbol = NSImageView()
+    private let valueLabel = NSTextField(labelWithString: "")
+    private let expressionLabel = NSTextField(labelWithString: "")
+    private let actionHintLabel = NSTextField(labelWithString: "")
+    private let keycap = KeycapView(size: .compact)
+    private lazy var textStack = NSStackView(views: [valueLabel, expressionLabel])
+    private lazy var trailingStack = NSStackView(views: [actionHintLabel, keycap])
+
+    private var rowIndex = -1
+    private var isSelectedState = false
+    private var isCommandHeldState = false
+    private var isCopiedFeedback = false
+
+    init() {
+        super.init(frame: .zero)
+
+        badgeView.wantsLayer = true
+        badgeView.layer?.cornerRadius = 8
+        badgeView.layer?.cornerCurve = .continuous
+        badgeView.layer?.borderWidth = 1
+
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        badgeSymbol.image = NSImage(systemSymbolName: "equal", accessibilityDescription: "计算结果")?
+            .withSymbolConfiguration(symbolConfig)
+        badgeSymbol.contentTintColor = LampTheme.accent
+        badgeSymbol.imageScaling = .scaleNone
+
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: 22, weight: .semibold)
+        valueLabel.textColor = .labelColor
+        valueLabel.lineBreakMode = .byTruncatingMiddle
+        valueLabel.allowsDefaultTighteningForTruncation = true
+        valueLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        valueLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        expressionLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        expressionLabel.textColor = .secondaryLabelColor
+        expressionLabel.lineBreakMode = .byTruncatingMiddle
+        expressionLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        expressionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2
+        textStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        actionHintLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        actionHintLabel.textColor = .secondaryLabelColor
+        actionHintLabel.setContentHuggingPriority(.required, for: .horizontal)
+        actionHintLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        actionHintLabel.isHidden = true
+
+        trailingStack.orientation = .horizontal
+        trailingStack.alignment = .centerY
+        trailingStack.spacing = 6
+        trailingStack.setContentHuggingPriority(.required, for: .horizontal)
+        trailingStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        badgeSymbol.translatesAutoresizingMaskIntoConstraints = false
+        badgeView.addSubview(badgeSymbol)
+
+        for view in [badgeView, textStack, trailingStack] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+
+        textField = valueLabel
+
+        NSLayoutConstraint.activate([
+            badgeView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            badgeView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            badgeView.widthAnchor.constraint(equalToConstant: 32),
+            badgeView.heightAnchor.constraint(equalTo: badgeView.widthAnchor),
+
+            badgeSymbol.centerXAnchor.constraint(equalTo: badgeView.centerXAnchor),
+            badgeSymbol.centerYAnchor.constraint(equalTo: badgeView.centerYAnchor),
+
+            trailingStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            trailingStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            textStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 58),
+            textStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingStack.leadingAnchor, constant: -12),
+            textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        updateLayerColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        isCopiedFeedback = false
+        isSelectedState = false
+        isCommandHeldState = false
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColors()
+    }
+
+    func configure(
+        result: CalculatorResult,
+        rowIndex: Int,
+        isSelected: Bool,
+        isCommandHeld: Bool
+    ) {
+        valueLabel.stringValue = result.displayValue
+        valueLabel.toolTip = result.displayValue
+        expressionLabel.stringValue = result.expression
+        expressionLabel.toolTip = result.expression
+        self.rowIndex = rowIndex
+        self.isSelectedState = isSelected
+        self.isCommandHeldState = isCommandHeld
+        self.isCopiedFeedback = false
+        updateTrailingState()
+    }
+
+    func setSelected(_ selected: Bool) {
+        guard isSelectedState != selected else { return }
+        isSelectedState = selected
+        updateTrailingState()
+    }
+
+    func setCommandHeld(_ held: Bool) {
+        guard isCommandHeldState != held else { return }
+        isCommandHeldState = held
+        updateTrailingState()
+    }
+
+    func setCopiedFeedback(_ copied: Bool) {
+        guard isCopiedFeedback != copied else { return }
+        isCopiedFeedback = copied
+        updateTrailingState()
+    }
+
+    private func updateTrailingState() {
+        if isCopiedFeedback {
+            actionHintLabel.stringValue = "已复制"
+            actionHintLabel.textColor = LampTheme.matchHighlightText
+            actionHintLabel.isHidden = false
+        } else if isSelectedState {
+            actionHintLabel.stringValue = isCommandHeldState ? "填入输入框" : "复制"
+            actionHintLabel.textColor = .secondaryLabelColor
+            actionHintLabel.isHidden = false
+        } else {
+            actionHintLabel.isHidden = true
+        }
+
+        if isSelectedState {
+            keycap.configure(
+                text: isCommandHeldState ? "⌘↩" : "↩",
+                style: isCommandHeldState ? .accent : .prominent
+            )
+            keycap.isHidden = false
+        } else if rowIndex >= 0 && rowIndex < 9 {
+            keycap.configure(
+                text: "⌘\(rowIndex + 1)",
+                style: isCommandHeldState ? .accent : .muted
+            )
+            keycap.isHidden = false
+        } else {
+            keycap.isHidden = true
+        }
+    }
+
+    private func updateLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            badgeView.layer?.backgroundColor = LampTheme.calculatorBadgeFill.cgColor
+            badgeView.layer?.borderColor = LampTheme.calculatorBadgeBorder.cgColor
         }
     }
 }
