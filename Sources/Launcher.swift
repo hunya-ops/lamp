@@ -18,7 +18,18 @@ enum LampApplication {
 
 private final class LampNSApplication: NSApplication {
     override func reportException(_ exception: NSException) {
-        CrashLogger.recordException(exception, source: "NSApplication.reportException")
+        let userInfoDescription: String? = exception.userInfo.flatMap { info in
+            guard !info.isEmpty else { return nil }
+            return info.map { "\($0.key): \($0.value)" }.sorted().joined(separator: "; ")
+        }
+        CrashLogger.recordExceptionReport(
+            identity: ObjectIdentifier(exception),
+            name: exception.name.rawValue,
+            reason: exception.reason,
+            userInfoDescription: userInfoDescription,
+            callStackSymbols: exception.callStackSymbols,
+            source: "NSApplication.reportException"
+        )
         super.reportException(exception)
     }
 }
@@ -358,7 +369,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         panel.initialFirstResponder = field
     }
 
-    private nonisolated static func makeMaterialMask(radius: CGFloat) -> NSImage {
+    private static func makeMaterialMask(radius: CGFloat) -> NSImage {
         let inset = ceil(radius * 1.6)
         let side = 2 * inset + 1
         let mask = NSImage(size: NSSize(width: side, height: side), flipped: false) { _ in

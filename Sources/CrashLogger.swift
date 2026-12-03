@@ -106,6 +106,8 @@ private nonisolated(unsafe) var signalHeaderLength: Int = 0
 private nonisolated(unsafe) let signalFramesPtr = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 128)
 private nonisolated(unsafe) var previousExceptionHandler: (@convention(c) (NSException) -> Void)?
 
+private typealias SignalAction = Darwin.sigaction
+
 private let crashSignals: [Int32] = [SIGABRT, SIGILL, SIGSEGV, SIGBUS, SIGFPE, SIGTRAP]
 
 private func crashUncaughtExceptionHandler(_ exception: NSException) {
@@ -172,11 +174,13 @@ private func signalName(_ sig: Int32) -> StaticString {
 }
 
 private func reraiseDefaultSignal(_ sig: Int32) {
-    var dfl = Darwin.sigaction()
+    var dfl = SignalAction()
     dfl.__sigaction_u.__sa_handler = nil
     Darwin.sigemptyset(&dfl.sa_mask)
     dfl.sa_flags = 0
-    Darwin.sigaction(sig, &dfl, nil)
+    withUnsafePointer(to: &dfl) { ptr in
+        _ = sigaction(sig, ptr, nil)
+    }
 
     var unblockSet = sigset_t()
     Darwin.sigemptyset(&unblockSet)
@@ -281,11 +285,13 @@ enum CrashLogger {
         NSSetUncaughtExceptionHandler(crashUncaughtExceptionHandler)
 
         for sig in crashSignals {
-            var action = Darwin.sigaction()
+            var action = SignalAction()
             action.__sigaction_u.__sa_handler = crashSignalHandler
             Darwin.sigemptyset(&action.sa_mask)
             action.sa_flags = Int32(SA_RESETHAND)
-            Darwin.sigaction(sig, &action, nil)
+            withUnsafePointer(to: &action) { ptr in
+                _ = sigaction(sig, ptr, nil)
+            }
         }
 
         let info = appMetadata()
@@ -306,32 +312,50 @@ enum CrashLogger {
     }
 
     static func recordException(_ exception: NSException, source: String) {
-        let key = ObjectIdentifier(exception)
-        let isNew = exceptionLock.withLock { recorded -> Bool in
-            if recorded.contains(key) { return false }
-            recorded.insert(key)
-            return true
-        }
-        guard isNew else { return }
-
-        recordBreadcrumb("exception(\(source)): \(exception.name.rawValue)")
-        let breadcrumbs = snapshotBreadcrumbs()
-        let report = formatExceptionReport(
+        recordExceptionReport(
+            identity: ObjectIdentifier(exception),
             name: exception.name.rawValue,
             reason: exception.reason,
             userInfoDescription: formatUserInfo(exception.userInfo),
             callStackSymbols: exception.callStackSymbols,
+            source: source
+        )
+    }
+
+    static func recordExceptionReport(
+        identity: ObjectIdentifier,
+        name: String,
+        reason: String?,
+        userInfoDescription: String?,
+        callStackSymbols: [String],
+        source: String
+    ) {
+        let isNew = exceptionLock.withLock { recorded -> Bool in
+            if recorded.contains(identity) { return false }
+            recorded.insert(identity)
+            return true
+        }
+        guard isNew else { return }
+
+        recordBreadcrumb("exception(\(source)): \(name)")
+        let breadcrumbs = snapshotBreadcrumbs()
+        let now = Date()
+        let report = formatExceptionReport(
+            name: name,
+            reason: reason,
+            userInfoDescription: userInfoDescription,
+            callStackSymbols: callStackSymbols,
             source: source,
             breadcrumbs: breadcrumbs,
-            date: Date()
+            date: now
         )
 
         let dir = logsDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let crashURL = uniqueCrashURL(in: dir, date: Date(), pid: String(ProcessInfo.processInfo.processIdentifier))
+        let crashURL = uniqueCrashURL(in: dir, date: now, pid: String(ProcessInfo.processInfo.processIdentifier))
         try? report.write(to: crashURL, atomically: true, encoding: .utf8)
 
-        let summary = "[\(Date().ISO8601Format(.iso8601(timeZone: .current)))] EXCEPTION (\(source)): \(exception.name.rawValue) - \(exception.reason ?? "<none>") -> \(crashURL.lastPathComponent)"
+        let summary = "[\(now.ISO8601Format(.iso8601(timeZone: .current)))] EXCEPTION (\(source)): \(name) - \(reason ?? "<none>") -> \(crashURL.lastPathComponent)"
         writeRuntimeLog(summary, in: dir, maxBytes: maxRuntimeLogBytes)
     }
 
