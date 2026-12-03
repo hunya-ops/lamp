@@ -1782,13 +1782,51 @@ enum Calculator {
         var copy = decimal
         NSDecimalCompact(&copy)
         let raw = NSDecimalString(&copy, posixLocale)
-        guard let (_, sigExp) = significantDigitsInfo(from: raw) else { return Decimal(0) }
-        let scale = max(-128, min(127, (maxSignificantDigits - 1) - sigExp))
-        var rounded = Decimal(0)
-        NSDecimalRound(&rounded, &copy, scale, .plain)
-        guard !rounded.isNaN else { return nil }
-        NSDecimalCompact(&rounded)
-        return rounded == 0 ? Decimal(0) : rounded
+        let sign = raw.hasPrefix("-") ? "-" : ""
+        guard let info = significantDigitsInfo(from: raw) else { return Decimal(0) }
+        let rounded = roundDecimalDigits(info.digits, sigExp: info.sigExp, maxSigDigits: maxSignificantDigits)
+        let (_, copyString) = formatPlainOrScientific(sign: sign, digits: rounded.digits, sigExp: rounded.sigExp)
+        if let result = Decimal(string: copyString, locale: posixLocale), !result.isNaN {
+            var compacted = result == 0 ? Decimal(0) : result
+            NSDecimalCompact(&compacted)
+            return compacted
+        }
+        return nil
+    }
+
+    private static func roundDecimalDigits(
+        _ digits: String,
+        sigExp: Int,
+        maxSigDigits: Int
+    ) -> (digits: String, sigExp: Int) {
+        var chars = Array(digits)
+        var resolvedExp = sigExp
+        if chars.count > maxSigDigits {
+            let roundUpDigit = chars[maxSigDigits]
+            chars = Array(chars.prefix(maxSigDigits))
+            if roundUpDigit >= "5" {
+                var idx = chars.count - 1
+                var carry = true
+                while idx >= 0 && carry {
+                    if chars[idx] == "9" {
+                        chars[idx] = "0"
+                        idx -= 1
+                    } else if let scalar = chars[idx].asciiValue {
+                        chars[idx] = Character(UnicodeScalar(scalar + 1))
+                        carry = false
+                    }
+                }
+                if carry {
+                    chars.insert("1", at: 0)
+                    chars.removeLast()
+                    resolvedExp += 1
+                }
+            }
+        }
+        while chars.count > 1 && chars.last == "0" {
+            chars.removeLast()
+        }
+        return (String(chars), resolvedExp)
     }
 
     private static func significantDigitsInfo(from rawDecimalString: String) -> (digits: String, sigExp: Int)? {
@@ -1821,14 +1859,13 @@ enum Calculator {
     private static func formatDecimalOrFloat(_ value: CalcValue) -> (display: String, copy: String)? {
         switch value.core {
         case .decimal(let d, let inexact):
-            let resolved: Decimal
             if inexact {
-                guard let cleaned = cleanInexactDecimal(d) else { return nil }
-                resolved = cleaned
-            } else {
-                resolved = d
+                if let cleaned = cleanInexactDecimal(d) {
+                    return formatExactDecimal(cleaned)
+                }
+                return formatDouble(NSDecimalNumber(decimal: d).doubleValue)
             }
-            return formatExactDecimal(resolved)
+            return formatExactDecimal(d)
         case .double(let x):
             return formatDouble(x)
         }
@@ -1870,19 +1907,8 @@ enum Calculator {
             return ("\(sign)\(groupedInt).\(fracPart)", "\(sign)\(rawInt).\(fracPart)")
         }
 
-        var rounded = Decimal(0)
-        let scale = max(-128, min(127, (maxSignificantDigits - 1) - sigInfo.sigExp))
-        NSDecimalRound(&rounded, &copy, scale, .plain)
-        if rounded.isNaN {
-            return formatDouble(NSDecimalNumber(decimal: decimal).doubleValue)
-        }
-        NSDecimalCompact(&rounded)
-        let roundedRaw = NSDecimalString(&rounded, posixLocale)
-        guard let roundedInfo = significantDigitsInfo(from: roundedRaw) else {
-            return ("0", "0")
-        }
-        let sci = formatScientific(sign: roundedRaw.hasPrefix("-") ? "-" : "", digits: roundedInfo.digits, sigExp: roundedInfo.sigExp)
-        return (sci, sci)
+        let rounded = roundDecimalDigits(sigInfo.digits, sigExp: sigInfo.sigExp, maxSigDigits: maxSignificantDigits)
+        return formatPlainOrScientific(sign: sign, digits: rounded.digits, sigExp: rounded.sigExp)
     }
 
     private static func formatDouble(_ value: Double) -> (display: String, copy: String)? {
@@ -1895,22 +1921,32 @@ enum Calculator {
         let components = formattedSci.split(separator: "e", maxSplits: 1)
         guard components.count == 2, let exp = Int(components[1]) else { return nil }
 
-        let sigDigits = components[0].filter { $0 != "." }
-        guard !sigDigits.isEmpty else { return ("0", "0") }
+        var trimmedDigits = components[0].filter { $0 != "." }
+        guard !trimmedDigits.isEmpty else { return ("0", "0") }
+        while trimmedDigits.count > 1 && trimmedDigits.hasSuffix("0") {
+            trimmedDigits.removeLast()
+        }
+        return formatPlainOrScientific(sign: sign, digits: trimmedDigits, sigExp: exp)
+    }
 
-        if exp >= -6 && exp < 15 {
-            var trimmedDigits = sigDigits
+    private static func formatPlainOrScientific(
+        sign: String,
+        digits: String,
+        sigExp: Int
+    ) -> (display: String, copy: String) {
+        if sigExp >= -6 && sigExp < 15 {
+            var trimmedDigits = digits
             while trimmedDigits.count > 1 && trimmedDigits.hasSuffix("0") {
                 trimmedDigits.removeLast()
             }
 
             let rawInt: String
             let fracPart: String
-            if exp < 0 {
+            if sigExp < 0 {
                 rawInt = "0"
-                fracPart = String(repeating: "0", count: -exp - 1) + trimmedDigits
+                fracPart = String(repeating: "0", count: -sigExp - 1) + trimmedDigits
             } else {
-                let intCount = exp + 1
+                let intCount = sigExp + 1
                 if trimmedDigits.count <= intCount {
                     rawInt = trimmedDigits + String(repeating: "0", count: intCount - trimmedDigits.count)
                     fracPart = ""
@@ -1927,7 +1963,7 @@ enum Calculator {
             return ("\(sign)\(groupedInt).\(fracPart)", "\(sign)\(rawInt).\(fracPart)")
         }
 
-        let sci = formatScientific(sign: sign, digits: sigDigits, sigExp: exp)
+        let sci = formatScientific(sign: sign, digits: digits, sigExp: sigExp)
         return (sci, sci)
     }
 
