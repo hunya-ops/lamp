@@ -37,35 +37,40 @@ private final class RecorderWindow: NSWindow {
 }
 
 private final class RecorderFieldView: NSView {
-    private let titleLabel = NSTextField(labelWithString: "")
+    private let contentStack = NSStackView()
     private let hintLabel = NSTextField(labelWithString: "点击录制")
     private let cancelButton = NSButton(title: "取消", target: nil, action: nil)
 
     var onStartRecording: (() -> Void)?
     var onCancelRecording: (() -> Void)?
 
+    private var hoverTrackingArea: NSTrackingArea?
+    private var isHovered = false
     private var isRecording = false
+
+    override var acceptsFirstResponder: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.cornerRadius = 10
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
 
-        titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        contentStack.orientation = .horizontal
+        contentStack.alignment = .centerY
+        contentStack.spacing = 6
+        contentStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        contentStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         hintLabel.font = .systemFont(ofSize: 12)
         hintLabel.textColor = .secondaryLabelColor
         hintLabel.setContentHuggingPriority(.required, for: .horizontal)
         hintLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        cancelButton.bezelStyle = .inline
-        cancelButton.isBordered = false
+        cancelButton.bezelStyle = .rounded
+        cancelButton.controlSize = .small
         cancelButton.font = .systemFont(ofSize: 12)
-        cancelButton.contentTintColor = .secondaryLabelColor
         cancelButton.target = self
         cancelButton.action = #selector(cancelClicked)
         cancelButton.keyEquivalent = ""
@@ -77,7 +82,7 @@ private final class RecorderFieldView: NSView {
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
-        let stack = NSStackView(views: [titleLabel, spacer, hintLabel, cancelButton])
+        let stack = NSStackView(views: [contentStack, spacer, hintLabel, cancelButton])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 8
@@ -104,54 +109,154 @@ private final class RecorderFieldView: NSView {
         updateAppearance()
     }
 
+    override func resetCursorRects() {
+        if !isRecording {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateAppearance()
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard !isRecording else { return }
+        window?.makeFirstResponder(self)
         onStartRecording?()
     }
 
+    override func keyDown(with event: NSEvent) {
+        if !isRecording,
+           !event.isARepeat,
+           event.keyCode == UInt16(kVK_Space) || event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter),
+           ShortcutModifiers(nsFlags: event.modifierFlags).isEmpty {
+            onStartRecording?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
     func update(currentShortcut: Shortcut?, isRecording: Bool, state: RecorderState) {
+        let wasRecording = self.isRecording
         self.isRecording = isRecording
+        if wasRecording != isRecording {
+            window?.invalidateCursorRects(for: self)
+        }
         hintLabel.isHidden = isRecording
         cancelButton.isHidden = !isRecording
+
+        clearContentStack()
+        let accessibilityText: String
 
         if isRecording {
             switch state {
             case .idle:
-                titleLabel.stringValue = "按下快捷键，或双击修饰键"
-                titleLabel.font = .systemFont(ofSize: 14, weight: .regular)
-                titleLabel.textColor = .secondaryLabelColor
+                accessibilityText = "按下快捷键，或双击修饰键"
+                contentStack.addArrangedSubview(
+                    makeLabel(accessibilityText, size: 13.5, weight: .regular, color: .secondaryLabelColor)
+                )
             case .holdingModifiers(let modifiers):
-                titleLabel.stringValue = "\(modifiers.symbolPrefix)…"
-                titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
-                titleLabel.textColor = .labelColor
+                accessibilityText = "\(modifiers.symbolPrefix)…"
+                for symbol in modifiers.symbolList {
+                    contentStack.addArrangedSubview(makeKeycap(symbol, style: .accent))
+                }
+                contentStack.addArrangedSubview(
+                    makeLabel("…", size: 14, weight: .medium, color: .secondaryLabelColor)
+                )
             case .waitingSecondTap(let key):
-                titleLabel.stringValue = "再按一次 \(key.symbol)"
-                titleLabel.font = .systemFont(ofSize: 14, weight: .medium)
-                titleLabel.textColor = .labelColor
+                accessibilityText = "再按一次 \(key.symbol)"
+                contentStack.addArrangedSubview(
+                    makeLabel("再按一次", size: 14, weight: .medium, color: .labelColor)
+                )
+                contentStack.addArrangedSubview(makeKeycap(key.symbol, style: .accent))
             case .holdingSecondTap(let key):
-                titleLabel.stringValue = "双击 \(key.symbol)"
-                titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
-                titleLabel.textColor = .labelColor
+                accessibilityText = "双击 \(key.symbol)"
+                contentStack.addArrangedSubview(
+                    makeLabel("双击", size: 14, weight: .medium, color: .labelColor)
+                )
+                contentStack.addArrangedSubview(makeKeycap(key.symbol, style: .accent))
+            }
+        } else if let currentShortcut {
+            accessibilityText = currentShortcut.label
+            switch currentShortcut {
+            case .combo:
+                for token in currentShortcut.keycapTokens {
+                    contentStack.addArrangedSubview(makeKeycap(token, style: .prominent))
+                }
+            case .doubleTap(let key):
+                contentStack.addArrangedSubview(
+                    makeLabel("双击", size: 14, weight: .medium, color: .secondaryLabelColor)
+                )
+                contentStack.addArrangedSubview(makeKeycap(key.symbol, style: .prominent))
             }
         } else {
-            titleLabel.stringValue = currentShortcut?.label ?? "未设置"
-            titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
-            titleLabel.textColor = currentShortcut == nil ? .secondaryLabelColor : .labelColor
+            accessibilityText = "未设置"
+            contentStack.addArrangedSubview(
+                makeLabel(accessibilityText, size: 14, weight: .regular, color: .secondaryLabelColor)
+            )
         }
 
-        setAccessibilityValue(titleLabel.stringValue)
+        setAccessibilityValue(accessibilityText)
         updateAppearance()
+    }
+
+    private func clearContentStack() {
+        for view in contentStack.arrangedSubviews {
+            contentStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+    }
+
+    private func makeLabel(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: size, weight: weight)
+        label.textColor = color
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return label
+    }
+
+    private func makeKeycap(_ text: String, style: KeycapView.Style) -> KeycapView {
+        let keycap = KeycapView(size: .regular)
+        keycap.configure(text: text, style: style)
+        return keycap
     }
 
     private func updateAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if isRecording {
-                layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.10).cgColor
-                layer?.borderColor = NSColor.systemOrange.cgColor
+                layer?.backgroundColor = LampTheme.recorderActiveFill.cgColor
+                layer?.borderColor = LampTheme.recorderActiveBorder.cgColor
                 layer?.borderWidth = 1.5
+            } else if isHovered {
+                layer?.backgroundColor = LampTheme.recorderHoverFill.cgColor
+                layer?.borderColor = LampTheme.recorderHoverBorder.cgColor
+                layer?.borderWidth = 1
             } else {
-                layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-                layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+                layer?.backgroundColor = LampTheme.recorderIdleFill.cgColor
+                layer?.borderColor = LampTheme.recorderIdleBorder.cgColor
                 layer?.borderWidth = 1
             }
         }
@@ -307,6 +412,7 @@ final class ShortcutRecorderWindowController: NSObject, NSWindowDelegate {
             statusRow.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32),
             footerRow.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32),
         ])
+        window.initialFirstResponder = recorderField
     }
 
     private func startRecording() {
@@ -447,6 +553,9 @@ final class ShortcutRecorderWindowController: NSObject, NSWindowDelegate {
     }
 
     private func refreshUI() {
+        let wasVisible = window.isVisible
+        let previousTop = window.frame.maxY
+
         recorderField.update(currentShortcut: currentShortcut, isRecording: isRecording, state: engine.state)
 
         if let errorMessage {
@@ -470,7 +579,11 @@ final class ShortcutRecorderWindowController: NSObject, NSWindowDelegate {
             false
         }
         resetButton.isEnabled = !isDefaultActive
+        doneButton.keyEquivalent = isRecording ? "" : "\r"
         window.layoutIfNeeded()
+        if wasVisible && abs(window.frame.maxY - previousTop) > 0.5 {
+            window.setFrameOrigin(NSPoint(x: window.frame.origin.x, y: previousTop - window.frame.height))
+        }
     }
 
     @objc private func restoreDefaultClicked() {

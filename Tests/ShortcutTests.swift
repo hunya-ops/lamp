@@ -129,6 +129,16 @@ enum ShortcutTests {
         try expect(Shortcut.doubleTap(.option).label == "双击 ⌥", "Double-tap Option label mismatch")
         try expect(Shortcut.doubleTap(.shift).label == "双击 ⇧", "Double-tap Shift label mismatch")
         try expect(Shortcut.doubleTap(.command).label == "双击 ⌘", "Double-tap Command label mismatch")
+
+        try expect(ShortcutModifiers([.command, .control]).symbolList == ["⌃", "⌘"],
+                   "symbolList must preserve ⌃⌥⇧⌘ order")
+        try expect(ShortcutModifiers.option.symbolList == ["⌥"], "Single symbolList mismatch")
+        try expect(Shortcut.optionSpace.keycapTokens == ["⌥", "空格"], "optionSpace keycapTokens mismatch")
+        try expect(Shortcut.optionShiftSpace.keycapTokens == ["⌥", "⇧", "空格"], "optionShiftSpace keycapTokens mismatch")
+        try expect(Shortcut.combo(keyCode: UInt16(kVK_F5), modifiers: []).keycapTokens == ["F5"],
+                   "Bare F5 keycapTokens mismatch")
+        try expect(Shortcut.doubleTap(.option).keycapTokens == ["⌥"], "doubleTap keycapTokens mismatch")
+        try expect(allMods.keycapTokens == ["⌃", "⌥", "⇧", "⌘", "A"], "allMods keycapTokens mismatch")
     }
 
     private static func testDoubleTapDetector() throws {

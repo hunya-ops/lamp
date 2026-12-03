@@ -4,6 +4,10 @@ import AppKit
 enum LampGlyph {
     static let image: NSImage = {
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+            let transform = NSAffineTransform()
+            transform.translateX(by: -0.2, yBy: -0.6)
+            transform.concat()
+
             NSColor.black.set()
 
             let arm = NSBezierPath()

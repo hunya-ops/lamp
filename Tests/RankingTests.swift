@@ -14,6 +14,10 @@ private func entry(_ id: String, _ title: String, aliases: [String] = [], lastUs
     AppEntry(id: "app:\(id)", title: title, url: URL(fileURLWithPath: "/Applications/\(title).app"), aliases: aliases, lastUsed: lastUsed)
 }
 
+private func fullRange(_ text: String) -> NSRange {
+    NSRange(location: 0, length: text.utf16.count)
+}
+
 @main
 enum RankingTests {
     static func main() {
@@ -25,6 +29,8 @@ enum RankingTests {
             try testFuzzyBoundaryScoring()
             try testFrecencyAndLegacyMigration()
             try testStrictWeakOrderingStability()
+            try testIMEMarkedTextNormalizationAndSearch()
+            try testMatchHighlightAndHistoryEmpty()
             print("All RankingTests passed.")
         } catch {
             fputs("RankingTests failed: \(error)\n", stderr)
@@ -203,5 +209,167 @@ enum RankingTests {
         let reversed = ranked(items.reversed(), for: req, history: history, rememberKeywords: true, now: now).map(\.id)
         try expect(forward == reversed, "Ranking must satisfy strict weak ordering independent of input order")
         try expect(forward.count == 6, "Expected all 6 entries to match 'no'")
+    }
+
+    private static func testIMEMarkedTextNormalizationAndSearch() throws {
+        let chrome = entry("com.google.Chrome", "Google Chrome")
+        let safari = entry("com.apple.Safari", "Safari")
+        let wechat = entry("com.tencent.xinWeChat", "微信", aliases: ["WeChat", "wei xin"])
+        let transfer = entry("com.example.Transfer", "传输", aliases: ["chuan shu"])
+        let vscode = entry("com.microsoft.VSCode", "Visual Studio Code", aliases: ["VSCode"])
+        let empty = UsageHistory()
+
+        let markedCH = SearchRequest("ch", markedRange: fullRange("ch"))
+        try expect(markedCH == SearchRequest("ch"), "Marked 'ch' should match committed SearchRequest('ch')")
+        try expect(markedCH.historyKey == "app:ch", "Marked 'ch' should keep historyKey 'app:ch'")
+        let chResults = ranked([safari, chrome, wechat], for: markedCH, history: empty, rememberKeywords: true)
+        try expect(chResults.map(\.id) == [chrome.id, wechat.id],
+                   "Marked 'ch' should match Google Chrome and WeChat; got \(chResults.map(\.title))")
+
+        let markedChrome = SearchRequest("ch\u{2006}ro\u{2006}me", markedRange: fullRange("ch\u{2006}ro\u{2006}me"))
+        try expect(markedChrome.tokens == ["chrome"], "Expected U+2006 separators in marked Latin text to collapse")
+        try expect(chrome.matchScore(for: markedChrome)?.tier == 1, "'ch\\u{2006}ro\\u{2006}me' should match Google Chrome at Tier 1")
+
+        let markedSafari = SearchRequest("sa\u{2006}fa\u{2006}ri", markedRange: fullRange("sa\u{2006}fa\u{2006}ri"))
+        try expect(markedSafari.tokens == ["safari"], "Expected 'sa\\u{2006}fa\\u{2006}ri' to normalize to 'safari'")
+        try expect(safari.matchScore(for: markedSafari)?.tier == 0, "'sa\\u{2006}fa\\u{2006}ri' should exact-match Safari at Tier 0")
+
+        let markedWeixin = SearchRequest("wei\u{2006}xin", markedRange: fullRange("wei\u{2006}xin"))
+        try expect(markedWeixin.tokens == ["weixin"], "Expected 'wei\\u{2006}xin' to normalize to 'weixin'")
+        try expect(wechat.matchScore(for: markedWeixin)?.tier == 0, "'wei\\u{2006}xin' should match 微信 at Tier 0")
+
+        try expect(SearchRequest("ch ro me", markedRange: fullRange("ch ro me")).tokens == ["chrome"],
+                   "Marked spaces between Latin syllables should collapse")
+        try expect(SearchRequest("ch'ro'me", markedRange: fullRange("ch'ro'me")).tokens == ["chrome"],
+                   "Marked apostrophes between Latin syllables should collapse")
+        try expect(SearchRequest("ch\u{2019}ro\u{2019}me", markedRange: fullRange("ch\u{2019}ro\u{2019}me")).tokens == ["chrome"],
+                   "Marked curly apostrophes between Latin syllables should collapse")
+        try expect(SearchRequest("ch'", markedRange: fullRange("ch'")).tokens == ["ch"],
+                   "Trailing apostrophe in marked text should be stripped")
+        try expect(SearchRequest("'", markedRange: fullRange("'")).tokens.isEmpty,
+                   "Standalone apostrophe in marked text should produce empty tokens")
+
+        let committedZh = SearchRequest("传", markedRange: NSRange(location: NSNotFound, length: 0))
+        let zhResults = ranked([chrome, transfer, wechat], for: committedZh, history: empty, rememberKeywords: true)
+        try expect(zhResults.map(\.id) == [transfer.id],
+                   "Committed Chinese '传' should switch results to 传输 and exclude Google Chrome; got \(zhResults.map(\.title))")
+        let committedWechat = SearchRequest("微信", markedRange: NSRange(location: NSNotFound, length: 0))
+        try expect(wechat.matchScore(for: committedWechat)?.tier == 0, "Committed '微信' should match 微信 at Tier 0")
+
+        let partialMarked = SearchRequest("vs co\u{2006}de", markedRange: NSRange(location: 3, length: 5))
+        try expect(partialMarked.tokens == ["vs", "code"],
+                   "Committed spaces outside markedRange should be preserved; got \(partialMarked.tokens)")
+        try expect(ranked([chrome, vscode], for: partialMarked, history: empty, rememberKeywords: true).first?.id == vscode.id,
+                   "Partial marked 'vs co\\u{2006}de' should match Visual Studio Code")
+        try expect(SearchRequest("ch ro", markedRange: nil).tokens == ["ch", "ro"],
+                   "Nil markedRange should preserve space-separated tokens")
+
+        let mixedMarked = SearchRequest("微\u{2006}xin", markedRange: fullRange("微\u{2006}xin"))
+        try expect(mixedMarked.tokens == ["微", "xin"],
+                   "Mixed CJK and Latin in marked range should keep a word boundary space; got \(mixedMarked.tokens)")
+        try expect(wechat.matchScore(for: mixedMarked)?.tier == 1,
+                   "Mixed marked '微\\u{2006}xin' should match 微信 at Tier 1")
+        try expect(SearchRequest("微\u{2006}信", markedRange: fullRange("微\u{2006}信")).tokens == ["微信"],
+                   "IME narrow separator between CJK characters should collapse")
+        try expect(SearchRequest("微 信", markedRange: fullRange("微 信")).tokens == ["微", "信"],
+                   "Explicit space between CJK characters in marked range should be preserved")
+
+        let fullwidthCH = SearchRequest("ｃｈ", markedRange: fullRange("ｃｈ"))
+        try expect(fullwidthCH.tokens == ["ch"], "Fullwidth 'ｃｈ' should fold to 'ch'")
+        try expect(chrome.matchScore(for: fullwidthCH)?.tier == 1, "Fullwidth 'ｃｈ' should match Google Chrome at Tier 1")
+        let fullwidthChro = SearchRequest("ｃｈ\u{2006}ｒｏ", markedRange: fullRange("ｃｈ\u{2006}ｒｏ"))
+        try expect(fullwidthChro.tokens == ["chro"], "Fullwidth 'ｃｈ\\u{2006}ｒｏ' should normalize and fold to 'chro'")
+        try expect(chrome.matchScore(for: fullwidthChro)?.tier == 1, "Fullwidth 'ｃｈ\\u{2006}ｒｏ' should match Google Chrome at Tier 1")
+
+        try expect(searchQueryText(from: "🚗ch\u{2006}ro", markedRange: NSRange(location: 2, length: 5)) == "🚗chro",
+                   "UTF-16 surrogate pair before markedRange should normalize safely")
+        try expect(searchQueryText(from: "chrome", markedRange: NSRange(location: 100, length: 5)) == "chrome",
+                   "Out-of-bounds markedRange location should safely return original text")
+        try expect(searchQueryText(from: "chrome", markedRange: NSRange(location: 0, length: 100)) == "chrome",
+                   "Out-of-bounds markedRange length should safely return original text")
+        try expect(searchQueryText(from: "🚗", markedRange: NSRange(location: 0, length: 1)) == "🚗",
+                   "Surrogate-splitting markedRange should safely return original text")
+    }
+
+    private static func highlightedSubstrings(in text: String, ranges: [NSRange]) -> [String] {
+        let nsText = text as NSString
+        return ranges.map { nsText.substring(with: $0) }
+    }
+
+    private static func testMatchHighlightAndHistoryEmpty() throws {
+        var history = UsageHistory()
+        try expect(history.isEmpty, "Fresh history should be empty")
+        history.record("app:safari", for: SearchRequest("sa"))
+        try expect(!history.isEmpty, "History should not be empty after recording")
+        history.clear()
+        try expect(history.isEmpty, "History should be empty after clear")
+
+        let vscode = entry("vscode", "Visual Studio Code", aliases: ["VSCode"])
+        try expect(vscode.matchHighlight(for: SearchRequest("")) == .empty, "Empty query should produce empty highlight")
+
+        let visHighlight = vscode.matchHighlight(for: SearchRequest("vis"))
+        try expect(highlightedSubstrings(in: vscode.title, ranges: visHighlight.titleRanges) == ["Vis"],
+                   "Prefix highlight mismatch: \(visHighlight.titleRanges)")
+        try expect(visHighlight.matchedAlias == nil && visHighlight.aliasRanges.isEmpty,
+                   "Title match should not show alias hint")
+
+        let vscHighlight = vscode.matchHighlight(for: SearchRequest("vsc"))
+        try expect(highlightedSubstrings(in: vscode.title, ranges: vscHighlight.titleRanges) == ["V", "S", "C"],
+                   "Word-chain highlight mismatch for 'vsc'")
+
+        let vscodeHighlight = vscode.matchHighlight(for: SearchRequest("vscode"))
+        try expect(highlightedSubstrings(in: vscode.title, ranges: vscodeHighlight.titleRanges) == ["V", "S", "Code"],
+                   "Word-chain highlight mismatch for 'vscode'")
+
+        let vsCodeHighlight = vscode.matchHighlight(for: SearchRequest("vs code"))
+        try expect(highlightedSubstrings(in: vscode.title, ranges: vsCodeHighlight.titleRanges) == ["V", "S", "Code"],
+                   "Multi-token highlight mismatch for 'vs code'")
+
+        let fuzzyHighlight = vscode.matchHighlight(for: SearchRequest("vcode"))
+        try expect(highlightedSubstrings(in: vscode.title, ranges: fuzzyHighlight.titleRanges) == ["V", "Code"],
+                   "Fuzzy highlight mismatch for 'vcode'")
+
+        let audioSetup = entry("audio", "Audio MIDI Setup")
+        let amstHighlight = audioSetup.matchHighlight(for: SearchRequest("amst"))
+        try expect(highlightedSubstrings(in: audioSetup.title, ranges: amstHighlight.titleRanges) == ["A", "M", "S", "t"],
+                   "Fuzzy highlight mismatch for 'amst'")
+
+        let wechat = AppEntry(
+            id: "app:wechat",
+            title: "微信",
+            url: URL(fileURLWithPath: "/Applications/微信.app"),
+            aliases: ["WeChat"],
+            pinyinAliases: ["wei xin"]
+        )
+        let wechatAliasHighlight = wechat.matchHighlight(for: SearchRequest("wechat"))
+        try expect(wechatAliasHighlight.titleRanges.isEmpty, "Alias-only match should have empty titleRanges")
+        try expect(wechatAliasHighlight.matchedAlias == "WeChat", "Expected matchedAlias 'WeChat'")
+        try expect(highlightedSubstrings(in: "WeChat", ranges: wechatAliasHighlight.aliasRanges) == ["WeChat"],
+                   "Expected full alias highlight")
+
+        let chatAliasHighlight = wechat.matchHighlight(for: SearchRequest("chat"))
+        try expect(chatAliasHighlight.matchedAlias == "WeChat", "Word match on alias should show 'WeChat'")
+        try expect(highlightedSubstrings(in: "WeChat", ranges: chatAliasHighlight.aliasRanges) == ["Chat"],
+                   "Expected word highlight 'Chat' inside 'WeChat'")
+
+        let pinyinOnly = wechat.matchHighlight(for: SearchRequest("weixin"))
+        try expect(pinyinOnly == .empty, "Synthetic pinyin alias should never be surfaced as matchedAlias")
+
+        let mixedHighlight = wechat.matchHighlight(for: SearchRequest("微 chat"))
+        try expect(highlightedSubstrings(in: wechat.title, ranges: mixedHighlight.titleRanges) == ["微"],
+                   "Mixed query should highlight matched title part")
+        try expect(mixedHighlight.matchedAlias == "WeChat", "Mixed query should surface matched display alias")
+        try expect(highlightedSubstrings(in: "WeChat", ranges: mixedHighlight.aliasRanges) == ["Chat"],
+                   "Mixed query should highlight matched alias part")
+
+        let cafe = entry("cafe", "🚀 Café App")
+        let cafeHighlight = cafe.matchHighlight(for: SearchRequest("ｃａｆｅ"))
+        try expect(highlightedSubstrings(in: cafe.title, ranges: cafeHighlight.titleRanges) == ["Café"],
+                   "Emoji + diacritic + fullwidth UTF-16 range mismatch")
+
+        let decomposedCafe = entry("dcafe", "🚀 Cafe\u{0301} App")
+        let decomposedHighlight = decomposedCafe.matchHighlight(for: SearchRequest("cafe"))
+        try expect(highlightedSubstrings(in: decomposedCafe.title, ranges: decomposedHighlight.titleRanges) == ["Cafe\u{0301}"],
+                   "Decomposed combining mark UTF-16 range should include combining accent")
     }
 }

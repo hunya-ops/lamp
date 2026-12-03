@@ -36,13 +36,17 @@ struct ShortcutModifiers: OptionSet, Codable, Hashable, Sendable {
 
     static let primaryNonShift: ShortcutModifiers = [.control, .option, .command]
 
-    var symbolPrefix: String {
-        var result = ""
+    var symbolList: [String] {
+        var result: [String] = []
         if contains(.control) { result.append(ModifierKey.control.symbol) }
         if contains(.option) { result.append(ModifierKey.option.symbol) }
         if contains(.shift) { result.append(ModifierKey.shift.symbol) }
         if contains(.command) { result.append(ModifierKey.command.symbol) }
         return result
+    }
+
+    var symbolPrefix: String {
+        symbolList.joined()
     }
 
     var singleModifierKey: ModifierKey? {
@@ -146,6 +150,15 @@ enum Shortcut: Codable, Hashable, Sendable {
             let prefix = modifiers.symbolPrefix
             let key = Self.keyLabel(for: keyCode)
             return prefix.isEmpty ? key : "\(prefix) \(key)"
+        }
+    }
+
+    var keycapTokens: [String] {
+        switch self {
+        case .doubleTap(let key):
+            [key.symbol]
+        case .combo(let keyCode, let modifiers):
+            modifiers.symbolList + [Self.keyLabel(for: keyCode)]
         }
     }
 

@@ -1,12 +1,13 @@
 import Foundation
 
-struct SearchRequest: Sendable {
+struct SearchRequest: Sendable, Equatable {
     let term: String
     let foldedTerm: String
     let tokens: [String]
 
-    init(_ input: String) {
-        term = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    init(_ input: String, markedRange: NSRange? = nil) {
+        let effectiveInput = searchQueryText(from: input, markedRange: markedRange)
+        term = effectiveInput.trimmingCharacters(in: .whitespacesAndNewlines)
         foldedTerm = folded(term)
         tokens = foldedTerm.split(whereSeparator: { $0.isWhitespace }).map(String.init)
     }
@@ -14,6 +15,67 @@ struct SearchRequest: Sendable {
     var historyKey: String? {
         guard !tokens.isEmpty else { return nil }
         return "app:\(tokens.joined(separator: " "))"
+    }
+}
+
+func searchQueryText(from text: String, markedRange: NSRange?) -> String {
+    guard let markedRange,
+          markedRange.location != NSNotFound,
+          markedRange.location >= 0,
+          markedRange.length > 0,
+          let range = Range(markedRange, in: text) else {
+        return text
+    }
+    return String(text[..<range.lowerBound]) + normalizeMarkedSegment(text[range]) + String(text[range.upperBound...])
+}
+
+private func normalizeMarkedSegment(_ segment: Substring) -> String {
+    var result = ""
+    result.reserveCapacity(segment.count)
+    var lastContentCharacter: Character?
+    var pendingSeparators: [Character] = []
+
+    for character in segment {
+        if isMarkedSeparator(character) {
+            if lastContentCharacter != nil {
+                pendingSeparators.append(character)
+            }
+            continue
+        }
+
+        if let prev = lastContentCharacter, !pendingSeparators.isEmpty {
+            let prevIsLatin = isLatinWordCharacter(prev)
+            let currIsLatin = isLatinWordCharacter(character)
+            if prevIsLatin && currIsLatin {
+                // Collapse syllable separators (spaces, U+2006, apostrophes) inside marked Latin preedit text.
+            } else if prevIsLatin != currIsLatin {
+                result.append(" ")
+            } else if !pendingSeparators.allSatisfy(isIMENarrowSeparator) {
+                result.append(" ")
+            }
+            pendingSeparators.removeAll(keepingCapacity: true)
+        }
+
+        result.append(character)
+        lastContentCharacter = character
+    }
+
+    return result
+}
+
+private func isMarkedSeparator(_ character: Character) -> Bool {
+    character.isWhitespace || character == "'" || character == "\u{2019}"
+}
+
+private func isIMENarrowSeparator(_ character: Character) -> Bool {
+    character == "\u{2006}" || character == "'" || character == "\u{2019}"
+}
+
+private func isLatinWordCharacter(_ character: Character) -> Bool {
+    let normalized = folded(String(character))
+    guard !normalized.isEmpty else { return false }
+    return normalized.unicodeScalars.allSatisfy { scalar in
+        (0x30...0x39).contains(scalar.value) || (0x61...0x7A).contains(scalar.value)
     }
 }
 
@@ -36,21 +98,54 @@ struct MatchScore: Comparable, Sendable {
     }
 }
 
+struct MatchHighlight: Equatable, Sendable {
+    let titleRanges: [NSRange]
+    let matchedAlias: String?
+    let aliasRanges: [NSRange]
+
+    static let empty = MatchHighlight(titleRanges: [], matchedAlias: nil, aliasRanges: [])
+}
+
 struct AppEntry: Sendable {
     let id: String
     let title: String
     let url: URL
     let lastUsed: Date?
+    private let titleSearch: SearchName
+    private let displayAliasSearches: [SearchName]
     private let names: [SearchName]
 
-    init(id: String, title: String, url: URL, aliases: [String], lastUsed: Date? = nil) {
+    init(
+        id: String,
+        title: String,
+        url: URL,
+        aliases: [String],
+        pinyinAliases: [String] = [],
+        lastUsed: Date? = nil
+    ) {
         self.id = id
         self.title = title
         self.url = url
         self.lastUsed = lastUsed
+        self.titleSearch = SearchName(title)
+
+        let foldedTitle = folded(title)
+        var seenDisplay = Set<String>()
+        if !foldedTitle.isEmpty {
+            seenDisplay.insert(foldedTitle)
+        }
+        var displaySearches: [SearchName] = []
+        for alias in aliases where !alias.isEmpty {
+            let foldedAlias = folded(alias)
+            if !foldedAlias.isEmpty, seenDisplay.insert(foldedAlias).inserted {
+                displaySearches.append(SearchName(alias))
+            }
+        }
+        self.displayAliasSearches = displaySearches
+
         var unique: [String] = []
         var seen = Set<String>()
-        for candidate in [title] + aliases where !candidate.isEmpty {
+        for candidate in [title] + aliases + pinyinAliases where !candidate.isEmpty {
             if seen.insert(candidate).inserted {
                 unique.append(candidate)
             }
@@ -99,56 +194,228 @@ struct AppEntry: Sendable {
 
         return best
     }
+
+    func matchHighlight(for request: SearchRequest) -> MatchHighlight {
+        guard !request.tokens.isEmpty else { return .empty }
+
+        let titleFull = titleSearch.matchTokenWithRanges(request.foldedTerm)
+        var titleMulti: (score: MatchScore, ranges: [NSRange])?
+        if request.tokens.count > 1,
+           let matched = Self.matchAllTokens(request.tokens, in: titleSearch) {
+            titleMulti = matched
+        }
+
+        let chosenTitleRanges: [NSRange]?
+        switch (titleFull, titleMulti) {
+        case let (full?, multi?):
+            chosenTitleRanges = full.score <= multi.score ? full.ranges : multi.ranges
+        case let (full?, nil):
+            chosenTitleRanges = full.ranges
+        case let (nil, multi?):
+            chosenTitleRanges = multi.ranges
+        case (nil, nil):
+            chosenTitleRanges = nil
+        }
+
+        if let chosenTitleRanges {
+            return MatchHighlight(
+                titleRanges: mergeNSRanges(chosenTitleRanges, maxLength: title.utf16.count),
+                matchedAlias: nil,
+                aliasRanges: []
+            )
+        }
+
+        var partialTitleRanges: [NSRange] = []
+        var unmatchedTokens: [String] = []
+        if request.tokens.count > 1 {
+            for token in request.tokens {
+                if let match = titleSearch.matchTokenWithRanges(token) {
+                    partialTitleRanges.append(contentsOf: match.ranges)
+                } else {
+                    unmatchedTokens.append(token)
+                }
+            }
+        }
+        let mergedTitleRanges = mergeNSRanges(partialTitleRanges, maxLength: title.utf16.count)
+
+        var bestAlias: (priority: Int, score: MatchScore, name: String, ranges: [NSRange])?
+        for aliasSearch in displayAliasSearches {
+            let fullMatch = aliasSearch.matchTokenWithRanges(request.foldedTerm)
+            let multiMatch = request.tokens.count > 1
+                ? Self.matchAllTokens(request.tokens, in: aliasSearch)
+                : nil
+
+            let primaryCandidate: (score: MatchScore, ranges: [NSRange])?
+            switch (fullMatch, multiMatch) {
+            case let (full?, multi?):
+                primaryCandidate = full.score <= multi.score ? full : multi
+            case let (full?, nil):
+                primaryCandidate = full
+            case let (nil, multi?):
+                primaryCandidate = multi
+            case (nil, nil):
+                primaryCandidate = nil
+            }
+
+            if let candidate = primaryCandidate {
+                let shouldReplace = if let current = bestAlias {
+                    current.priority > 0 || candidate.score < current.score
+                } else {
+                    true
+                }
+                if shouldReplace {
+                    bestAlias = (0, candidate.score, aliasSearch.original, candidate.ranges)
+                }
+                continue
+            }
+
+            if !mergedTitleRanges.isEmpty && !unmatchedTokens.isEmpty,
+               let partialAliasMatch = Self.matchAllTokens(unmatchedTokens, in: aliasSearch) {
+                let shouldReplace = if let current = bestAlias {
+                    current.priority == 1 && partialAliasMatch.score < current.score
+                } else {
+                    true
+                }
+                if shouldReplace {
+                    bestAlias = (1, partialAliasMatch.score, aliasSearch.original, partialAliasMatch.ranges)
+                }
+            }
+        }
+
+        if let bestAlias {
+            return MatchHighlight(
+                titleRanges: mergedTitleRanges,
+                matchedAlias: bestAlias.name,
+                aliasRanges: mergeNSRanges(bestAlias.ranges, maxLength: bestAlias.name.utf16.count)
+            )
+        }
+
+        return MatchHighlight(titleRanges: mergedTitleRanges, matchedAlias: nil, aliasRanges: [])
+    }
+
+    private static func matchAllTokens(
+        _ tokens: [String],
+        in name: SearchName
+    ) -> (score: MatchScore, ranges: [NSRange])? {
+        var maxTier = 0
+        var sumDetail = 0
+        var ranges: [NSRange] = []
+        for token in tokens {
+            guard let match = name.matchTokenWithRanges(token) else { return nil }
+            maxTier = max(maxTier, match.score.tier)
+            sumDetail += match.score.detail
+            ranges.append(contentsOf: match.ranges)
+        }
+        return (MatchScore(tier: maxTier, detail: sumDetail), ranges)
+    }
 }
 
 private struct SearchName: Sendable {
+    private struct WordToken: Sendable {
+        let text: String
+        let chars: [Character]
+        let ranges: [NSRange]
+    }
+
+    let original: String
     let text: String
+    let textChars: [Character]
+    let textCharRanges: [NSRange]
     let words: [String]
     let wordChars: [[Character]]
+    let wordCharRanges: [[NSRange]]
     let compact: String
     let compactChars: [Character]
+    let compactCharRanges: [NSRange]
     let wordStarts: [Bool]
 
     init(_ name: String) {
-        text = folded(name)
+        original = name
+
+        var builtText = ""
+        var builtTextChars: [Character] = []
+        var builtTextRanges: [NSRange] = []
+        var utf16Offset = 0
+        for character in name {
+            let utf16Length = character.utf16.count
+            let range = NSRange(location: utf16Offset, length: utf16Length)
+            utf16Offset += utf16Length
+            for foldedChar in folded(String(character)) {
+                builtText.append(foldedChar)
+                builtTextChars.append(foldedChar)
+                builtTextRanges.append(range)
+            }
+        }
+        text = builtText
+        textChars = builtTextChars
+        textCharRanges = builtTextRanges
+
         let split = Self.splitWords(name)
-        words = split
-        wordChars = split.map(Array.init)
-        compact = split.joined()
+        words = split.map(\.text)
+        wordChars = split.map(\.chars)
+        wordCharRanges = split.map(\.ranges)
+        compact = split.map(\.text).joined()
+
+        let totalCompactChars = split.reduce(0) { $0 + $1.chars.count }
         var chars: [Character] = []
+        var charRanges: [NSRange] = []
         var starts: [Bool] = []
-        chars.reserveCapacity(compact.count)
-        starts.reserveCapacity(compact.count)
-        for word in wordChars {
-            for (index, character) in word.enumerated() {
-                chars.append(character)
+        chars.reserveCapacity(totalCompactChars)
+        charRanges.reserveCapacity(totalCompactChars)
+        starts.reserveCapacity(totalCompactChars)
+
+        for token in split {
+            for index in token.chars.indices {
+                chars.append(token.chars[index])
+                charRanges.append(token.ranges[index])
                 starts.append(index == 0)
             }
         }
         compactChars = chars
+        compactCharRanges = charRanges
         wordStarts = starts
     }
 
-    private static func splitWords(_ name: String) -> [String] {
-        let chars = Array(name)
-        var result: [String] = []
-        var current = ""
+    private static func splitWords(_ name: String) -> [WordToken] {
+        var indexedChars: [(character: Character, range: NSRange)] = []
+        indexedChars.reserveCapacity(name.count)
+        var utf16Offset = 0
+        for character in name {
+            let utf16Length = character.utf16.count
+            indexedChars.append((character, NSRange(location: utf16Offset, length: utf16Length)))
+            utf16Offset += utf16Length
+        }
+
+        var result: [WordToken] = []
+        var current: [(character: Character, range: NSRange)] = []
 
         func flush() {
             guard !current.isEmpty else { return }
-            let word = folded(current)
-            if !word.isEmpty { result.append(word) }
+            var wordText = ""
+            var wordChars: [Character] = []
+            var wordRanges: [NSRange] = []
+            for item in current {
+                for foldedChar in folded(String(item.character)) {
+                    wordText.append(foldedChar)
+                    wordChars.append(foldedChar)
+                    wordRanges.append(item.range)
+                }
+            }
+            if !wordText.isEmpty {
+                result.append(WordToken(text: wordText, chars: wordChars, ranges: wordRanges))
+            }
             current.removeAll(keepingCapacity: true)
         }
 
-        for index in chars.indices {
-            let character = chars[index]
+        for index in indexedChars.indices {
+            let item = indexedChars[index]
+            let character = item.character
             guard character.isLetter || character.isNumber else {
                 flush()
                 continue
             }
-            if let prev = current.last {
-                let next = index + 1 < chars.count ? chars[index + 1] : nil
+            if let prev = current.last?.character {
+                let next = index + 1 < indexedChars.count ? indexedChars[index + 1].character : nil
                 let cjkBoundary = isCJKCharacter(prev) != isCJKCharacter(character)
                 let camelBoundary = (prev.isLowercase || prev.isNumber) && character.isUppercase
                 let acronymBoundary = prev.isUppercase && character.isUppercase && (next?.isLowercase == true)
@@ -156,65 +423,115 @@ private struct SearchName: Sendable {
                     flush()
                 }
             }
-            current.append(character)
+            current.append(item)
         }
         flush()
         return result
     }
 
     func matchToken(_ token: String) -> MatchScore? {
-        if text == token { return MatchScore(tier: 0, detail: 0) }
-        if token.count >= 2 && compact == token { return MatchScore(tier: 0, detail: 1) }
+        matchTokenWithRanges(token)?.score
+    }
 
-        if text.hasPrefix(token) { return MatchScore(tier: 1, detail: 0) }
-        if token.count >= 2 && compact.hasPrefix(token) { return MatchScore(tier: 1, detail: 1) }
-        if token.count >= 2 && matchesWordChain(token, fromStartOnly: true) {
-            return MatchScore(tier: 1, detail: 2)
+    func matchTokenWithRanges(_ token: String) -> (score: MatchScore, ranges: [NSRange])? {
+        let qChars = Array(token)
+        guard !qChars.isEmpty else { return nil }
+
+        if text == token { return (MatchScore(tier: 0, detail: 0), textCharRanges) }
+        if qChars.count >= 2 && compact == token { return (MatchScore(tier: 0, detail: 1), compactCharRanges) }
+
+        if text.hasPrefix(token) {
+            return (MatchScore(tier: 1, detail: 0), Array(textCharRanges.prefix(qChars.count)))
         }
-        if words.contains(where: { $0.hasPrefix(token) }) { return MatchScore(tier: 1, detail: 3) }
-        if token.count >= 2 && matchesWordChain(token, fromStartOnly: false) {
-            return MatchScore(tier: 1, detail: 4)
+        if qChars.count >= 2 && compact.hasPrefix(token) {
+            return (MatchScore(tier: 1, detail: 1), Array(compactCharRanges.prefix(qChars.count)))
+        }
+        if qChars.count >= 2, let ranges = matchWordChainRanges(qChars, fromStartOnly: true) {
+            return (MatchScore(tier: 1, detail: 2), ranges)
+        }
+        if let wordIndex = words.firstIndex(where: { $0.hasPrefix(token) }) {
+            return (MatchScore(tier: 1, detail: 3), Array(wordCharRanges[wordIndex].prefix(qChars.count)))
+        }
+        if qChars.count >= 2, let ranges = matchWordChainRanges(qChars, fromStartOnly: false) {
+            return (MatchScore(tier: 1, detail: 4), ranges)
         }
 
-        if text.contains(token) { return MatchScore(tier: 2, detail: 0) }
-        if token.count >= 2 && compact.contains(token) { return MatchScore(tier: 2, detail: 1) }
+        if let ranges = firstSubsequenceRange(of: qChars, in: textChars, ranges: textCharRanges) {
+            return (MatchScore(tier: 2, detail: 0), ranges)
+        }
+        if text.contains(token) {
+            return (MatchScore(tier: 2, detail: 0), [])
+        }
+        if qChars.count >= 2 {
+            if let ranges = firstSubsequenceRange(of: qChars, in: compactChars, ranges: compactCharRanges) {
+                return (MatchScore(tier: 2, detail: 1), ranges)
+            }
+            if compact.contains(token) {
+                return (MatchScore(tier: 2, detail: 1), [])
+            }
+        }
 
-        if let penalty = fuzzyPenalty(for: token) {
-            return MatchScore(tier: 3, detail: penalty)
+        if let fuzzy = fuzzyMatch(for: qChars) {
+            return (MatchScore(tier: 3, detail: fuzzy.penalty), fuzzy.ranges)
         }
         return nil
     }
 
-    private func matchesWordChain(_ query: String, fromStartOnly: Bool) -> Bool {
-        let qChars = Array(query)
+    private func firstSubsequenceRange(
+        of needle: [Character],
+        in haystack: [Character],
+        ranges: [NSRange]
+    ) -> [NSRange]? {
+        guard !needle.isEmpty, needle.count <= haystack.count else { return nil }
+        let limit = haystack.count - needle.count
+        for start in 0...limit {
+            var matched = true
+            for offset in 0..<needle.count where haystack[start + offset] != needle[offset] {
+                matched = false
+                break
+            }
+            if matched {
+                return Array(ranges[start..<(start + needle.count)])
+            }
+        }
+        return nil
+    }
+
+    private func matchWordChainRanges(_ qChars: [Character], fromStartOnly: Bool) -> [NSRange]? {
         let m = qChars.count
-        guard m >= 2, !wordChars.isEmpty else { return false }
+        guard m >= 2, !wordChars.isEmpty else { return nil }
 
         let starts = fromStartOnly ? (0..<1) : wordChars.indices
         for start in starts {
-            var reachable = Array(repeating: false, count: m + 1)
-            reachable[0] = true
-            for word in wordChars[start...] {
-                var next = Array(repeating: false, count: m + 1)
+            var paths: [[NSRange]?] = Array(repeating: nil, count: m + 1)
+            paths[0] = []
+            for wordIndex in start..<wordChars.count {
+                let word = wordChars[wordIndex]
+                let wordRanges = wordCharRanges[wordIndex]
+                var nextPaths: [[NSRange]?] = Array(repeating: nil, count: m + 1)
                 var any = false
-                for pos in 0..<m where reachable[pos] {
+                for pos in 0..<m {
+                    guard let prefixRanges = paths[pos] else { continue }
                     var len = 0
                     while len < word.count && pos + len < m && word[len] == qChars[pos + len] {
                         len += 1
-                        next[pos + len] = true
+                        if nextPaths[pos + len] == nil {
+                            nextPaths[pos + len] = prefixRanges + wordRanges[0..<len]
+                        }
                         any = true
                     }
                 }
-                if next[m] { return true }
+                if let matched = nextPaths[m] {
+                    return matched
+                }
                 if !any { break }
-                reachable = next
+                paths = nextPaths
             }
         }
-        return false
+        return nil
     }
 
-    private func fuzzyPenalty(for query: String) -> Int? {
-        let qChars = Array(query)
+    private func fuzzyMatch(for qChars: [Character]) -> (penalty: Int, ranges: [NSRange])? {
         guard qChars.count >= 3, qChars.count <= compactChars.count else { return nil }
 
         var qi = 0
@@ -230,24 +547,70 @@ private struct SearchName: Sendable {
             prevRow[ci] = (wordStarts[ci] ? 0 : 8) + ci
         }
 
+        var backpointers = Array(repeating: Array(repeating: -1, count: m), count: qChars.count)
         for qIndex in 1..<qChars.count {
             let target = qChars[qIndex]
             var curr = Array(repeating: Int.max, count: m)
             for ci in qIndex..<m where compactChars[ci] == target {
                 var best = Int.max
+                var bestPrev = -1
                 for prev in (qIndex - 1)..<ci where prevRow[prev] != Int.max {
                     let gap = ci - prev - 1
                     let step = gap == 0 ? 0 : (wordStarts[ci] ? 2 + min(gap, 6) : 10 + gap * 2)
-                    best = min(best, prevRow[prev] + step)
+                    let candidate = prevRow[prev] + step
+                    if candidate < best {
+                        best = candidate
+                        bestPrev = prev
+                    }
                 }
                 curr[ci] = best
+                backpointers[qIndex][ci] = bestPrev
             }
             prevRow = curr
         }
 
-        guard let penalty = prevRow.min(), penalty != Int.max else { return nil }
-        return penalty
+        var bestPenalty = Int.max
+        var bestEnd = -1
+        for ci in 0..<m where prevRow[ci] < bestPenalty {
+            bestPenalty = prevRow[ci]
+            bestEnd = ci
+        }
+        guard bestEnd >= 0, bestPenalty != Int.max else { return nil }
+
+        var indices = Array(repeating: 0, count: qChars.count)
+        var cursor = bestEnd
+        for qIndex in stride(from: qChars.count - 1, through: 0, by: -1) {
+            guard cursor >= 0 else { return (bestPenalty, []) }
+            indices[qIndex] = cursor
+            if qIndex > 0 {
+                cursor = backpointers[qIndex][cursor]
+            }
+        }
+        return (bestPenalty, indices.map { compactCharRanges[$0] })
     }
+}
+
+private func mergeNSRanges(_ ranges: [NSRange], maxLength: Int) -> [NSRange] {
+    let clamped = ranges.compactMap { range -> NSRange? in
+        guard range.location != NSNotFound, range.length > 0 else { return nil }
+        let start = max(0, min(range.location, maxLength))
+        let end = max(start, min(range.location + range.length, maxLength))
+        guard end > start else { return nil }
+        return NSRange(location: start, length: end - start)
+    }.sorted { lhs, rhs in
+        lhs.location != rhs.location ? lhs.location < rhs.location : lhs.length < rhs.length
+    }
+
+    var merged: [NSRange] = []
+    for range in clamped {
+        if let last = merged.last, range.location <= last.location + last.length {
+            let newEnd = max(last.location + last.length, range.location + range.length)
+            merged[merged.count - 1] = NSRange(location: last.location, length: newEnd - last.location)
+        } else {
+            merged.append(range)
+        }
+    }
+    return merged
 }
 
 struct UsageHistory: Codable, Sendable {
@@ -272,6 +635,8 @@ struct UsageHistory: Codable, Sendable {
 
     private var stats: [String: Stats] = [:]
     private var choices: [String: Choice] = [:]
+
+    var isEmpty: Bool { stats.isEmpty && choices.isEmpty }
 
     private enum CodingKeys: String, CodingKey {
         case stats

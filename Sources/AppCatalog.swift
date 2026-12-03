@@ -68,19 +68,26 @@ enum AppCatalog {
                 if let candidate { rawAliases.append(candidate) }
             }
 
-            var aliases: [String] = rawAliases
+            var pinyinAliases: [String] = []
             var seenNames = Set<String>()
             for candidate in [visibleName] + rawAliases {
                 guard seenNames.insert(candidate).inserted else { continue }
                 if let pinyin = pinyinAlias(for: candidate), !pinyin.isEmpty {
-                    aliases.append(pinyin)
+                    pinyinAliases.append(pinyin)
                 }
             }
 
             let lastUsed = MDItemCreateWithURL(kCFAllocatorDefault, url as CFURL).flatMap {
                 MDItemCopyAttribute($0, kMDItemLastUsedDate) as? Date
             }
-            entries.append(AppEntry(id: entryID, title: visibleName, url: url, aliases: aliases, lastUsed: lastUsed))
+            entries.append(AppEntry(
+                id: entryID,
+                title: visibleName,
+                url: url,
+                aliases: rawAliases,
+                pinyinAliases: pinyinAliases,
+                lastUsed: lastUsed
+            ))
         }
 
         return entries
