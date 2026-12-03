@@ -1917,16 +1917,44 @@ enum Calculator {
 
         let sign = value < 0 ? "-" : ""
         let absValue = Swift.abs(value)
-        let formattedSci = String(format: "%.11e", locale: posixLocale, absValue)
-        let components = formattedSci.split(separator: "e", maxSplits: 1)
+        if let parsed = parseScientificComponents(String(format: "%.11e", absValue)) {
+            return formatPlainOrScientific(sign: sign, digits: parsed.digits, sigExp: parsed.exp)
+        }
+
+        let formatter = NumberFormatter()
+        formatter.locale = posixLocale
+        formatter.numberStyle = .scientific
+        formatter.usesSignificantDigits = true
+        formatter.minimumSignificantDigits = 1
+        formatter.maximumSignificantDigits = maxSignificantDigits
+        formatter.minimumIntegerDigits = 1
+        formatter.maximumIntegerDigits = 1
+        formatter.roundingMode = .halfUp
+        formatter.exponentSymbol = "e"
+        formatter.groupingSeparator = ""
+        formatter.usesGroupingSeparator = false
+        if let formatted = formatter.string(from: NSNumber(value: absValue)),
+           let parsed = parseScientificComponents(formatted) {
+            return formatPlainOrScientific(sign: sign, digits: parsed.digits, sigExp: parsed.exp)
+        }
+
+        return nil
+    }
+
+    private static func parseScientificComponents(_ text: String) -> (digits: String, exp: Int)? {
+        let normalized = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: ",", with: ".")
+        let components = normalized.split(separator: "e", maxSplits: 1)
         guard components.count == 2, let exp = Int(components[1]) else { return nil }
 
         var trimmedDigits = components[0].filter { $0 != "." }
-        guard !trimmedDigits.isEmpty else { return ("0", "0") }
+        guard !trimmedDigits.isEmpty, trimmedDigits.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return nil }
         while trimmedDigits.count > 1 && trimmedDigits.hasSuffix("0") {
             trimmedDigits.removeLast()
         }
-        return formatPlainOrScientific(sign: sign, digits: trimmedDigits, sigExp: exp)
+        return (trimmedDigits, exp)
     }
 
     private static func formatPlainOrScientific(
