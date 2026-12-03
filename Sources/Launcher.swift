@@ -44,8 +44,21 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         NSMenuItemValidation {
     private static let panelWidth: CGFloat = 560
     private static let searchHeight: CGFloat = 64
+    private static let appRowHeight: CGFloat = 44
+    private static let sectionHeaderHeight: CGFloat = 26
+    private static let separatedSectionHeaderHeight: CGFloat = 36
+    private static let maxVisibleAppRows = 7
+    private static let frequentRecommendationLimit = 9
+    private static let emptyStateTotalLimit = 7
+    private static let resultsContentInsets = NSEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+    private static let zeroEdgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
     private static let cornerRadius: CGFloat = 16
     private static let shadowInsets = NSEdgeInsets(top: 18, left: 28, bottom: 36, right: 28)
+
+    private enum TableItem {
+        case sectionHeader(title: String, showsTopDivider: Bool)
+        case app(entry: AppEntry, highlight: MatchHighlight, appIndex: Int)
+    }
     private static let legacyBundleID = "local.frequent-search"
     private static let quickOpenKeyCodes: [UInt16] = [
         UInt16(kVK_ANSI_1), UInt16(kVK_ANSI_2), UInt16(kVK_ANSI_3),
@@ -75,6 +88,12 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let notice = NSView()
     private let message = NSTextField(labelWithString: "")
     private lazy var noticeHeight = notice.heightAnchor.constraint(equalToConstant: 0)
+    private lazy var scrollBottomConstraint = scroll.bottomAnchor.constraint(equalTo: notice.topAnchor)
+    private lazy var scrollCollapsedHeightConstraint: NSLayoutConstraint = {
+        let constraint = scroll.heightAnchor.constraint(equalToConstant: 0)
+        constraint.priority = .defaultLow
+        return constraint
+    }()
     private let icons = NSCache<NSURL, NSImage>()
     private let iconQueue = DispatchQueue(label: "local.lamp.icons", qos: .userInitiated)
     private let persistenceQueue = DispatchQueue(label: "local.lamp.persistence", qos: .utility)
@@ -93,8 +112,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var launchAtLoginItem: NSMenuItem?
     private var history = UsageHistory()
     private var apps: [AppEntry] = []
-    private var rows: [AppEntry] = []
-    private var rowHighlights: [MatchHighlight] = []
+    private var displayedApps: [AppEntry] = []
+    private var tableItems: [TableItem] = []
     private var duplicateTitles = Set<String>()
     private var runningAppPaths = Set<String>()
     private var inFlightIcons = Set<URL>()
@@ -349,8 +368,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             scroll.topAnchor.constraint(equalTo: header.bottomAnchor),
             scroll.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: notice.topAnchor),
-            divider.centerYAnchor.constraint(equalTo: scroll.topAnchor),
+            scrollCollapsedHeightConstraint,
+            divider.centerYAnchor.constraint(equalTo: header.bottomAnchor),
             divider.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 14),
             divider.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -14),
             divider.heightAnchor.constraint(equalToConstant: 1),
@@ -358,6 +377,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             noticeDivider.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 14),
             noticeDivider.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -14),
             noticeDivider.heightAnchor.constraint(equalToConstant: 1),
+            notice.topAnchor.constraint(greaterThanOrEqualTo: header.bottomAnchor),
             notice.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
             notice.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
             notice.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
@@ -395,21 +415,23 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.style = .plain
         table.backgroundColor = .clear
-        table.rowHeight = 44
+        table.rowHeight = Self.appRowHeight
         table.intercellSpacing = NSSize(width: 0, height: 2)
         table.allowsMultipleSelection = false
         table.dataSource = self
         table.delegate = self
         table.target = self
         table.action = #selector(openClickedResult)
+        table.canHoverRow = { [weak self] row in self?.isSelectableRow(row) ?? false }
         table.setAccessibilityLabel("应用搜索结果")
 
         scroll.automaticallyAdjustsContentInsets = false
-        scroll.contentInsets = NSEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+        scroll.contentInsets = Self.zeroEdgeInsets
         scroll.scrollerStyle = .overlay
-        scroll.hasVerticalScroller = true
+        scroll.hasVerticalScroller = false
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
+        scroll.isHidden = true
         scroll.documentView = table
     }
 
@@ -625,19 +647,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
             table.clearHover()
             field.stringValue = ""
             request = SearchRequest("")
-            updateResults()
-            if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
-                let visible = screen.visibleFrame
-                let width = min(Self.panelWidth, visible.width - 32)
-                let top = visible.maxY - min(145, visible.height / 5)
-                let surfaceRect = NSRect(
-                    x: visible.midX - width / 2,
-                    y: top - Self.searchHeight,
-                    width: width,
-                    height: Self.searchHeight
-                )
-                panel.setFrame(panelFrame(forSurfaceRect: surfaceRect), display: false)
-            }
+            updateResults(preserveSelection: false, repositionOnScreen: true)
             shadowView.needsDisplay = true
         }
         let session = searchSession
@@ -806,15 +816,33 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func prewarmIcons(for catalog: [AppEntry]) {
         let now = Date.now
-        let topApps = catalog.sorted { lhs, rhs in
-            let lhsScore = history.usage(of: lhs.id, now: now).score
-            let rhsScore = history.usage(of: rhs.id, now: now).score
-            if lhsScore != rhsScore { return lhsScore > rhsScore }
-            let lhsUsed = lhs.lastUsed ?? .distantPast
-            let rhsUsed = rhs.lastUsed ?? .distantPast
-            if lhsUsed != rhsUsed { return lhsUsed > rhsUsed }
-            return lhs.title < rhs.title
-        }.prefix(16)
+        let recommendations = recommendedApps(
+            from: catalog,
+            history: history,
+            frequentLimit: Self.frequentRecommendationLimit,
+            totalLimit: Self.emptyStateTotalLimit,
+            now: now
+        )
+        var seenIDs = Set<String>()
+        var topApps: [AppEntry] = []
+        for entry in recommendations.frequent + recommendations.defaults where seenIDs.insert(entry.id).inserted {
+            topApps.append(entry)
+        }
+        if topApps.count < 16 {
+            let sortedCatalog = catalog.sorted { lhs, rhs in
+                let lhsScore = history.usage(of: lhs.id, now: now).score
+                let rhsScore = history.usage(of: rhs.id, now: now).score
+                if lhsScore != rhsScore { return lhsScore > rhsScore }
+                let lhsUsed = lhs.lastUsed ?? .distantPast
+                let rhsUsed = rhs.lastUsed ?? .distantPast
+                if lhsUsed != rhsUsed { return lhsUsed > rhsUsed }
+                return lhs.title < rhs.title
+            }
+            for entry in sortedCatalog where seenIDs.insert(entry.id).inserted {
+                topApps.append(entry)
+                if topApps.count == 16 { break }
+            }
+        }
         for entry in topApps where icons.object(forKey: entry.url as NSURL) == nil {
             requestIcon(for: entry.url)
         }
@@ -841,11 +869,11 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         for row in visibleRows.location..<(visibleRows.location + visibleRows.length) {
             guard row >= 0,
                   row < table.numberOfRows,
-                  rows.indices.contains(row),
+                  let entry = appEntry(atTableRow: row),
                   let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ResultCell else {
                 continue
             }
-            cell.setRunning(runningAppPaths.contains(canonicalBundlePath(for: rows[row].url)))
+            cell.setRunning(runningAppPaths.contains(canonicalBundlePath(for: entry.url)))
         }
     }
 
@@ -885,98 +913,286 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         guard nextRequest != request else { return }
         request = nextRequest
         updateResults()
-        CrashLogger.recordBreadcrumb("syncSearchQuery(len=\(nextRequest.term.count), marked=\(markedLength), rows=\(rows.count))")
+        CrashLogger.recordBreadcrumb("syncSearchQuery(len=\(nextRequest.term.count), marked=\(markedLength), rows=\(displayedApps.count))")
     }
 
-    private func updateResults(preserveSelection: Bool = false) {
-        let selectedID: String? = if preserveSelection, rows.indices.contains(table.selectedRow) {
-            rows[table.selectedRow].id
+    private func updateResults(preserveSelection: Bool = false, repositionOnScreen: Bool = false) {
+        let selectedID: String? = if preserveSelection {
+            appEntry(atTableRow: table.selectedRow)?.id
         } else {
             nil
         }
 
-        rows = Array(ranked(apps, for: request, history: history, rememberKeywords: rememberKeywords).prefix(30))
-        rowHighlights = rows.map { $0.matchHighlight(for: request) }
+        let emptyMessage: String?
+        if request.tokens.isEmpty {
+            let recommendations = recommendedApps(
+                from: apps,
+                history: history,
+                frequentLimit: Self.frequentRecommendationLimit,
+                totalLimit: Self.emptyStateTotalLimit
+            )
+            var items: [TableItem] = []
+            var flatApps: [AppEntry] = []
+            if !recommendations.frequent.isEmpty {
+                items.append(.sectionHeader(title: "高频应用", showsTopDivider: false))
+                for entry in recommendations.frequent {
+                    items.append(.app(entry: entry, highlight: .empty, appIndex: flatApps.count))
+                    flatApps.append(entry)
+                }
+            }
+            if !recommendations.defaults.isEmpty {
+                items.append(.sectionHeader(title: "推荐应用", showsTopDivider: !recommendations.frequent.isEmpty))
+                for entry in recommendations.defaults {
+                    items.append(.app(entry: entry, highlight: .empty, appIndex: flatApps.count))
+                    flatApps.append(entry)
+                }
+            }
+            displayedApps = flatApps
+            tableItems = items
+            emptyMessage = nil
+        } else {
+            let matches = Array(ranked(apps, for: request, history: history, rememberKeywords: rememberKeywords).prefix(30))
+            displayedApps = matches
+            tableItems = matches.enumerated().map { index, entry in
+                .app(entry: entry, highlight: entry.matchHighlight(for: request), appIndex: index)
+            }
+            emptyMessage = matches.isEmpty ? (catalogTime == nil ? "正在查找应用…" : "未找到匹配的应用") : nil
+        }
+
         var titleCounts: [String: Int] = [:]
-        for entry in rows {
+        for entry in displayedApps {
             titleCounts[entry.title, default: 0] += 1
         }
         duplicateTitles = Set(titleCounts.compactMap { $0.value > 1 ? $0.key : nil })
 
-        let emptyMessage: String?
-        if request.tokens.isEmpty || !rows.isEmpty {
-            emptyMessage = nil
-        } else {
-            emptyMessage = catalogTime == nil ? "正在查找应用…" : "未找到匹配的应用"
-        }
         table.reloadData()
-        resizeResults(message: emptyMessage)
-        if !rows.isEmpty {
-            let targetRow = selectedID.flatMap { id in rows.firstIndex { $0.id == id } } ?? 0
-            selectRow(targetRow)
+        resizeResults(message: emptyMessage, repositionOnScreen: repositionOnScreen)
+        if let targetRow = selectedID.flatMap({ tableRowIndex(forAppID: $0) }) ?? firstSelectableTableRow() {
+            selectTableRow(targetRow)
         }
     }
 
-    private func resizeResults(message text: String?, isError: Bool = false) {
+    private func height(for item: TableItem) -> CGFloat {
+        switch item {
+        case .app:
+            return Self.appRowHeight
+        case .sectionHeader(_, let showsTopDivider):
+            return showsTopDivider ? Self.separatedSectionHeaderHeight : Self.sectionHeaderHeight
+        }
+    }
+
+    private func computeResultsHeight() -> CGFloat {
+        guard !tableItems.isEmpty else { return 0 }
+        var totalHeight: CGFloat = 0
+        var visibleApps = 0
+        for item in tableItems {
+            totalHeight += height(for: item) + table.intercellSpacing.height
+            if case .app = item {
+                visibleApps += 1
+                if visibleApps == Self.maxVisibleAppRows {
+                    break
+                }
+            }
+        }
+        return totalHeight + Self.resultsContentInsets.top + Self.resultsContentInsets.bottom
+    }
+
+    private func collapseResultsScrollIfNeeded() {
+        let needsCollapse = scrollBottomConstraint.isActive
+            || !scrollCollapsedHeightConstraint.isActive
+            || !scroll.isHidden
+            || scroll.hasVerticalScroller
+            || scroll.contentInsets.top != 0
+            || scroll.contentInsets.bottom != 0
+        guard needsCollapse else { return }
+        scrollBottomConstraint.isActive = false
+        scrollCollapsedHeightConstraint.isActive = true
+        scroll.isHidden = true
+        scroll.hasVerticalScroller = false
+        scroll.contentInsets = Self.zeroEdgeInsets
+        scroll.tile()
+    }
+
+    private func expandResultsScrollIfNeeded() {
+        let needsExpand = !scrollBottomConstraint.isActive
+            || scrollCollapsedHeightConstraint.isActive
+            || scroll.isHidden
+            || !scroll.hasVerticalScroller
+            || scroll.contentInsets.top != Self.resultsContentInsets.top
+            || scroll.contentInsets.bottom != Self.resultsContentInsets.bottom
+        if needsExpand {
+            scrollCollapsedHeightConstraint.isActive = false
+            scroll.contentInsets = Self.resultsContentInsets
+            scroll.hasVerticalScroller = true
+            scroll.isHidden = false
+            scrollBottomConstraint.isActive = true
+            scroll.tile()
+        }
+        panel.layoutIfNeeded()
+    }
+
+    private func resizeResults(
+        message text: String?,
+        isError: Bool = false,
+        repositionOnScreen: Bool = false
+    ) {
+        let hasResults = !tableItems.isEmpty
         message.stringValue = text ?? ""
         message.textColor = isError ? .systemRed : .secondaryLabelColor
         notice.isHidden = text == nil
-        noticeDivider.isHidden = notice.isHidden || rows.isEmpty
-        scroll.isHidden = rows.isEmpty
+        noticeDivider.isHidden = notice.isHidden || !hasResults
+
+        if !hasResults {
+            collapseResultsScrollIfNeeded()
+        }
+
         noticeHeight.constant = text == nil ? 0 : 42
-        let rowStep = table.rowHeight + table.intercellSpacing.height
-        let verticalPadding = scroll.contentInsets.top + scroll.contentInsets.bottom
-        let resultsHeight = rows.isEmpty ? 0 : CGFloat(min(rows.count, 7)) * rowStep + verticalPadding
+
+        if !hasResults {
+            panel.updateConstraintsIfNeeded()
+        }
+
+        let resultsHeight = computeResultsHeight()
         let height = Self.searchHeight + resultsHeight + noticeHeight.constant
         divider.isHidden = height == Self.searchHeight
 
-        let currentSurface = surfaceFrame(forPanelFrame: panel.frame)
-        guard currentSurface.height != height else { return }
-        var originY = currentSurface.maxY - height
-        if let visible = (panel.screen ?? NSScreen.main)?.visibleFrame {
-            originY = max(visible.minY + 16, min(originY, visible.maxY - height))
+        let nextSurface: NSRect
+        if repositionOnScreen {
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+                let visible = screen.visibleFrame
+                let width = min(Self.panelWidth, visible.width - 32)
+                let top = visible.maxY - min(145, visible.height / 5)
+                let originY = max(visible.minY + 16, min(top - height, visible.maxY - height))
+                nextSurface = NSRect(x: visible.midX - width / 2, y: originY, width: width, height: height)
+            } else {
+                let currentSurface = surfaceFrame(forPanelFrame: panel.frame)
+                nextSurface = NSRect(
+                    x: currentSurface.origin.x,
+                    y: currentSurface.maxY - height,
+                    width: currentSurface.width,
+                    height: height
+                )
+            }
+        } else {
+            let currentSurface = surfaceFrame(forPanelFrame: panel.frame)
+            var originY = currentSurface.maxY - height
+            if let visible = (panel.screen ?? NSScreen.main)?.visibleFrame {
+                originY = max(visible.minY + 16, min(originY, visible.maxY - height))
+            }
+            nextSurface = NSRect(x: currentSurface.origin.x, y: originY, width: currentSurface.width, height: height)
         }
-        let nextSurface = NSRect(x: currentSurface.origin.x, y: originY, width: currentSurface.width, height: height)
-        panel.setFrame(panelFrame(forSurfaceRect: nextSurface), display: panel.isVisible)
-        shadowView.needsDisplay = true
+
+        let targetPanelFrame = panelFrame(forSurfaceRect: nextSurface)
+        if repositionOnScreen || panel.frame != targetPanelFrame {
+            panel.setFrame(targetPanelFrame, display: panel.isVisible && !repositionOnScreen)
+            shadowView.needsDisplay = true
+        }
+
+        if hasResults {
+            expandResultsScrollIfNeeded()
+        }
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    private func isSelectableRow(_ row: Int) -> Bool {
+        guard tableItems.indices.contains(row) else { return false }
+        if case .app = tableItems[row] { return true }
+        return false
+    }
+
+    private func appEntry(atTableRow row: Int) -> AppEntry? {
+        guard tableItems.indices.contains(row) else { return nil }
+        if case .app(let entry, _, _) = tableItems[row] { return entry }
+        return nil
+    }
+
+    private func tableRowIndex(forAppID id: String) -> Int? {
+        tableItems.firstIndex { item in
+            if case .app(let entry, _, _) = item { return entry.id == id }
+            return false
+        }
+    }
+
+    private func firstSelectableTableRow() -> Int? {
+        tableItems.indices.first { isSelectableRow($0) }
+    }
+
+    private func lastSelectableTableRow() -> Int? {
+        tableItems.indices.last { isSelectableRow($0) }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { tableItems.count }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        guard tableItems.indices.contains(row) else { return Self.appRowHeight }
+        return height(for: tableItems[row])
+    }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        isSelectableRow(row)
+    }
+
+    func tableView(
+        _ tableView: NSTableView,
+        selectionIndexesForProposedSelection proposedSelectionIndexes: IndexSet
+    ) -> IndexSet {
+        let filtered = IndexSet(proposedSelectionIndexes.filter { isSelectableRow($0) })
+        if !filtered.isEmpty {
+            return filtered
+        }
+        if isSelectableRow(tableView.selectedRow) {
+            return IndexSet(integer: tableView.selectedRow)
+        }
+        return IndexSet()
+    }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        ResultRow()
+        guard tableItems.indices.contains(row) else { return ResultRow() }
+        switch tableItems[row] {
+        case .sectionHeader:
+            return SectionHeaderRow()
+        case .app:
+            return ResultRow()
+        }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard rows.indices.contains(row) else { return nil }
-        let identifier = NSUserInterfaceItemIdentifier("resultCell")
-        let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? ResultCell ?? ResultCell()
-        cell.identifier = identifier
-        let entry = rows[row]
-        let highlight = rowHighlights.indices.contains(row) ? rowHighlights[row] : .empty
-        let cachedIcon = icons.object(forKey: entry.url as NSURL)
-        if cachedIcon == nil {
-            requestIcon(for: entry.url)
+        guard tableItems.indices.contains(row) else { return nil }
+        switch tableItems[row] {
+        case .sectionHeader(let title, let showsTopDivider):
+            let identifier = NSUserInterfaceItemIdentifier("sectionHeaderCell")
+            let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? SectionHeaderCell
+                ?? SectionHeaderCell()
+            cell.identifier = identifier
+            cell.configure(title: title, showsTopDivider: showsTopDivider)
+            return cell
+        case .app(let entry, let highlight, let appIndex):
+            let identifier = NSUserInterfaceItemIdentifier("resultCell")
+            let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? ResultCell ?? ResultCell()
+            cell.identifier = identifier
+            let cachedIcon = icons.object(forKey: entry.url as NSURL)
+            if cachedIcon == nil {
+                requestIcon(for: entry.url)
+            }
+            let isRunning = runningAppPaths.contains(canonicalBundlePath(for: entry.url))
+            cell.configure(
+                name: entry.title,
+                highlight: highlight,
+                detail: disambiguationDetail(for: entry),
+                rowIndex: appIndex,
+                isSelected: tableView.isRowSelected(row),
+                isCommandHeld: isCommandHeld,
+                isRunning: isRunning,
+                icon: cachedIcon,
+                url: entry.url
+            )
+            return cell
         }
-        let isRunning = runningAppPaths.contains(canonicalBundlePath(for: entry.url))
-        cell.configure(
-            name: entry.title,
-            highlight: highlight,
-            detail: disambiguationDetail(for: entry),
-            rowIndex: row,
-            isSelected: tableView.isRowSelected(row),
-            isCommandHeld: isCommandHeld,
-            isRunning: isRunning,
-            icon: cachedIcon,
-            url: entry.url
-        )
-        return cell
     }
 
     private func disambiguationDetail(for entry: AppEntry) -> String? {
         guard duplicateTitles.contains(entry.title) else { return nil }
         let filename = entry.url.deletingPathExtension().lastPathComponent
-        let sameTitleRows = rows.filter { $0.title == entry.title }
+        let sameTitleRows = displayedApps.filter { $0.title == entry.title }
         let sameFilenameCount = sameTitleRows.count {
             $0.url.deletingPathExtension().lastPathComponent == filename
         }
@@ -1023,16 +1239,25 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
     }
 
-    private func selectRow(_ index: Int) {
-        guard index >= 0, index < rows.count, index < table.numberOfRows else { return }
+    private func selectTableRow(_ index: Int) {
+        guard isSelectableRow(index), index < table.numberOfRows else { return }
         table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        if index == firstSelectableTableRow(), index > 0 {
+            table.scrollRowToVisible(0)
+        }
         table.scrollRowToVisible(index)
     }
 
     private func stepSelection(by delta: Int) {
-        guard !rows.isEmpty else { return }
-        let current = max(0, table.selectedRow)
-        selectRow((current + delta + rows.count) % rows.count)
+        let selectableRows = tableItems.indices.filter { isSelectableRow($0) }
+        guard !selectableRows.isEmpty else { return }
+        if let currentPos = selectableRows.firstIndex(of: table.selectedRow) {
+            let nextPos = (currentPos + delta + selectableRows.count) % selectableRows.count
+            selectTableRow(selectableRows[nextPos])
+        } else {
+            let target = delta >= 0 ? selectableRows[0] : selectableRows[selectableRows.count - 1]
+            selectTableRow(target)
+        }
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
@@ -1040,11 +1265,11 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let pressed = event.modifierFlags.intersection(modifiers)
         if pressed == .command {
             if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
-                if !event.isARepeat { open(row: table.selectedRow, reveal: true) }
+                if !event.isARepeat { open(tableRow: table.selectedRow, reveal: true) }
                 return true
             }
             if let index = Self.quickOpenKeyCodes.firstIndex(of: event.keyCode) {
-                if !event.isARepeat { open(row: index, reveal: false) }
+                if !event.isARepeat { open(appIndex: index, reveal: false) }
                 return true
             }
         }
@@ -1061,12 +1286,12 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
         case UInt16(kVK_Tab) where pressed.isEmpty || pressed == .shift:
             stepSelection(by: pressed == .shift ? -1 : 1)
         case UInt16(kVK_UpArrow) where pressed == .command:
-            if !rows.isEmpty { selectRow(0) }
+            if let first = firstSelectableTableRow() { selectTableRow(first) }
         case UInt16(kVK_DownArrow) where pressed == .command:
-            if !rows.isEmpty { selectRow(rows.count - 1) }
+            if let last = lastSelectableTableRow() { selectTableRow(last) }
         case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
             guard pressed.isEmpty else { return false }
-            if !event.isARepeat { open(row: table.selectedRow, reveal: false) }
+            if !event.isARepeat { open(tableRow: table.selectedRow, reveal: false) }
         default:
             return false
         }
@@ -1075,14 +1300,22 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     @objc private func openClickedResult() {
         let reveal = NSApp.currentEvent?.modifierFlags.contains(.command) == true
-        open(row: table.clickedRow, reveal: reveal)
+        open(tableRow: table.clickedRow, reveal: reveal)
     }
 
-    private func open(row: Int, reveal: Bool) {
-        guard rows.indices.contains(row) else { return }
-        let entry = rows[row]
+    private func open(tableRow: Int, reveal: Bool) {
+        guard let entry = appEntry(atTableRow: tableRow) else { return }
+        open(entry: entry, reveal: reveal, rowDescription: "tableRow=\(tableRow)")
+    }
+
+    private func open(appIndex: Int, reveal: Bool) {
+        guard displayedApps.indices.contains(appIndex) else { return }
+        open(entry: displayedApps[appIndex], reveal: reveal, rowDescription: "appIndex=\(appIndex)")
+    }
+
+    private func open(entry: AppEntry, reveal: Bool, rowDescription: String) {
         let request = self.request
-        CrashLogger.recordBreadcrumb("open(row=\(row), reveal=\(reveal), rows=\(rows.count))")
+        CrashLogger.recordBreadcrumb("open(\(rowDescription), reveal=\(reveal), apps=\(displayedApps.count))")
         guard FileManager.default.fileExists(atPath: entry.url.path) else {
             catalogDirty = true
             refreshApps()
@@ -1363,6 +1596,7 @@ private final class BadgeView: NSView {
 private final class NonFocusingTableView: NSTableView {
     private var hoverTrackingArea: NSTrackingArea?
     private var hoveredRow = -1
+    var canHoverRow: ((Int) -> Bool)?
 
     override var acceptsFirstResponder: Bool { false }
 
@@ -1400,16 +1634,69 @@ private final class NonFocusingTableView: NSTableView {
     }
 
     private func setHoveredRow(_ nextRow: Int) {
-        guard nextRow != hoveredRow else { return }
+        let resolvedRow = (nextRow >= 0 && (canHoverRow?(nextRow) ?? true)) ? nextRow : -1
+        guard resolvedRow != hoveredRow else { return }
         if hoveredRow >= 0, hoveredRow < numberOfRows,
            let previous = rowView(atRow: hoveredRow, makeIfNecessary: false) as? ResultRow {
             previous.isHovered = false
         }
-        hoveredRow = nextRow
+        hoveredRow = resolvedRow
         if hoveredRow >= 0, hoveredRow < numberOfRows,
            let current = rowView(atRow: hoveredRow, makeIfNecessary: false) as? ResultRow {
             current.isHovered = true
         }
+    }
+}
+
+private final class SectionHeaderRow: NSTableRowView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        selectionHighlightStyle = .none
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+
+    override func drawSelection(in dirtyRect: NSRect) {}
+}
+
+private final class SectionHeaderCell: NSTableCellView {
+    private let separator = NSBox()
+    private let titleLabel = NSTextField(labelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+
+        separator.boxType = .separator
+        separator.isHidden = true
+
+        titleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        for view in [separator, titleLabel] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+
+        NSLayoutConstraint.activate([
+            separator.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            separator.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            separator.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            separator.heightAnchor.constraint(equalToConstant: 1),
+
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+            titleLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func configure(title: String, showsTopDivider: Bool) {
+        titleLabel.stringValue = title
+        separator.isHidden = !showsTopDivider
     }
 }
 

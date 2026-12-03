@@ -750,3 +750,111 @@ func ranked(_ entries: [AppEntry], for request: SearchRequest, history: UsageHis
         return first.entry.id < second.entry.id
     }.map(\.entry)
 }
+
+let defaultRecommendationBundleIDs: [String] = [
+    "com.apple.finder",
+    "com.apple.Safari",
+    "com.apple.systempreferences",
+    "com.apple.Terminal",
+    "com.apple.Notes",
+    "com.apple.mail",
+    "com.apple.iCal",
+    "com.apple.MobileSMS",
+    "com.apple.ActivityMonitor",
+    "com.apple.calculator",
+    "com.apple.Preview",
+    "com.apple.AppStore",
+]
+
+struct EmptyQueryRecommendations: Sendable {
+    let frequent: [AppEntry]
+    let defaults: [AppEntry]
+
+    var isEmpty: Bool { frequent.isEmpty && defaults.isEmpty }
+}
+
+private struct FrequentCandidate {
+    let entry: AppEntry
+    let scoreBucket: Int
+    let last: Date
+}
+
+private struct DefaultCandidate {
+    let entry: AppEntry
+    let tier: Int
+    let lastUsed: Date
+    let defaultRank: Int
+}
+
+private func bundleIdentifier(for entry: AppEntry) -> String? {
+    let raw = entry.id.hasPrefix("app:") ? String(entry.id.dropFirst(4)) : entry.id
+    let bundleID = raw.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+    return bundleID.isEmpty ? nil : bundleID.lowercased()
+}
+
+func recommendedApps(
+    from entries: [AppEntry],
+    history: UsageHistory,
+    frequentLimit: Int = 9,
+    totalLimit: Int = 7,
+    now: Date = .now
+) -> EmptyQueryRecommendations {
+    guard !entries.isEmpty, frequentLimit > 0 || totalLimit > 0 else {
+        return EmptyQueryRecommendations(frequent: [], defaults: [])
+    }
+
+    let frequentCap = max(0, frequentLimit)
+    let frequent: [AppEntry]
+    if frequentCap > 0 {
+        let candidates = entries.compactMap { entry -> FrequentCandidate? in
+            let usage = history.usage(of: entry.id, now: now)
+            guard usage.score > 0 else { return nil }
+            let scoreBucket = Int((usage.score * 100).rounded())
+            return FrequentCandidate(entry: entry, scoreBucket: scoreBucket, last: usage.last)
+        }
+        frequent = Array(candidates.sorted { first, second in
+            if first.scoreBucket != second.scoreBucket { return first.scoreBucket > second.scoreBucket }
+            if first.last != second.last { return first.last > second.last }
+            let firstUsed = first.entry.lastUsed ?? .distantPast
+            let secondUsed = second.entry.lastUsed ?? .distantPast
+            if firstUsed != secondUsed { return firstUsed > secondUsed }
+            let order = first.entry.title.localizedStandardCompare(second.entry.title)
+            if order != .orderedSame { return order == .orderedAscending }
+            return first.entry.id < second.entry.id
+        }.prefix(frequentCap).map(\.entry))
+    } else {
+        frequent = []
+    }
+
+    let remainingSlots = max(0, totalLimit - frequent.count)
+    guard remainingSlots > 0 else {
+        return EmptyQueryRecommendations(frequent: frequent, defaults: [])
+    }
+
+    let frequentIDs = Set(frequent.map(\.id))
+    let defaultRanks = Dictionary(
+        uniqueKeysWithValues: defaultRecommendationBundleIDs.enumerated().map { ($1.lowercased(), $0) }
+    )
+    let defaultCandidates = entries.compactMap { entry -> DefaultCandidate? in
+        guard !frequentIDs.contains(entry.id) else { return nil }
+        let rank = bundleIdentifier(for: entry).flatMap { defaultRanks[$0] }
+        let tier = entry.lastUsed != nil ? 0 : (rank != nil ? 1 : 2)
+        return DefaultCandidate(
+            entry: entry,
+            tier: tier,
+            lastUsed: entry.lastUsed ?? .distantPast,
+            defaultRank: rank ?? Int.max
+        )
+    }
+
+    let defaults = Array(defaultCandidates.sorted { first, second in
+        if first.tier != second.tier { return first.tier < second.tier }
+        if first.lastUsed != second.lastUsed { return first.lastUsed > second.lastUsed }
+        if first.defaultRank != second.defaultRank { return first.defaultRank < second.defaultRank }
+        let order = first.entry.title.localizedStandardCompare(second.entry.title)
+        if order != .orderedSame { return order == .orderedAscending }
+        return first.entry.id < second.entry.id
+    }.prefix(remainingSlots).map(\.entry))
+
+    return EmptyQueryRecommendations(frequent: frequent, defaults: defaults)
+}

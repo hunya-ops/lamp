@@ -31,6 +31,7 @@ enum RankingTests {
             try testStrictWeakOrderingStability()
             try testIMEMarkedTextNormalizationAndSearch()
             try testMatchHighlightAndHistoryEmpty()
+            try testEmptyQueryRecommendations()
             print("All RankingTests passed.")
         } catch {
             fputs("RankingTests failed: \(error)\n", stderr)
@@ -371,5 +372,144 @@ enum RankingTests {
         let decomposedHighlight = decomposedCafe.matchHighlight(for: SearchRequest("cafe"))
         try expect(highlightedSubstrings(in: decomposedCafe.title, ranges: decomposedHighlight.titleRanges) == ["Cafe\u{0301}"],
                    "Decomposed combining mark UTF-16 range should include combining accent")
+    }
+
+    private static func testEmptyQueryRecommendations() throws {
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        let finder = entry("com.apple.Finder", "Finder")
+        let safariDup = AppEntry(
+            id: "app:COM.APPLE.SAFARI:/Volumes/External/Safari.app",
+            title: "Safari Copy",
+            url: URL(fileURLWithPath: "/Volumes/External/Safari.app"),
+            aliases: []
+        )
+        let notes = entry("com.apple.Notes", "Notes")
+        let terminal = entry("com.apple.Terminal", "Terminal", lastUsed: now.addingTimeInterval(-120))
+        let mail = entry("com.apple.mail", "Mail")
+        let preview = entry("com.apple.Preview", "Preview", lastUsed: now.addingTimeInterval(-60))
+        let slack = entry("com.tinyspeck.slackmacgap", "Slack", lastUsed: now.addingTimeInterval(-30))
+        let alpha = entry("com.example.Alpha", "Alpha")
+        let zebra = entry("com.example.Zebra", "Zebra")
+        let beta = entry("com.example.Beta", "Beta")
+        let gamma = entry("com.example.Gamma", "Gamma")
+        let delta = entry("com.example.Delta", "Delta")
+
+        // 1. Empty history with Spotlight lastUsed metadata sorts defaults by lastUsed descending.
+        let metadataOnly = [
+            entry("a", "A", lastUsed: now.addingTimeInterval(-300)),
+            entry("b", "B", lastUsed: now.addingTimeInterval(-100)),
+            entry("c", "C", lastUsed: now.addingTimeInterval(-200)),
+            entry("d", "D", lastUsed: now.addingTimeInterval(-50)),
+            entry("e", "E", lastUsed: now.addingTimeInterval(-400)),
+            entry("f", "F", lastUsed: now.addingTimeInterval(-250)),
+            entry("g", "G", lastUsed: now.addingTimeInterval(-150)),
+            entry("h", "H", lastUsed: now.addingTimeInterval(-500)),
+        ]
+        let emptyHistory = UsageHistory()
+        try expect(ranked(metadataOnly, for: SearchRequest(""), history: emptyHistory, rememberKeywords: true, now: now).isEmpty,
+                   "ranked() should remain empty for empty search requests")
+        let metaRecs = recommendedApps(from: metadataOnly, history: emptyHistory, frequentLimit: 9, totalLimit: 7, now: now)
+        try expect(metaRecs.frequent.isEmpty, "Empty history should produce no frequent apps")
+        try expect(metaRecs.defaults.map(\.title) == ["D", "B", "G", "C", "F", "A", "E"],
+                   "Expected lastUsed descending defaults up to totalLimit; got \(metaRecs.defaults.map(\.title))")
+
+        // 2. Partial lastUsed + built-in bundle ID backfill (case-insensitive & path-suffixed) + alphabetical fallback.
+        let partialCatalog = [zebra, alpha, safariDup, notes, finder, terminal, mail, preview, slack]
+        let partialRecs = recommendedApps(from: partialCatalog, history: emptyHistory, frequentLimit: 9, totalLimit: 7, now: now)
+        try expect(partialRecs.frequent.isEmpty, "Expected no frequent apps without usage history")
+        try expect(
+            partialRecs.defaults.map(\.id) == [
+                slack.id,
+                preview.id,
+                terminal.id,
+                finder.id,
+                safariDup.id,
+                notes.id,
+                mail.id,
+            ],
+            "Expected lastUsed first, then built-in bundle ID order; got \(partialRecs.defaults.map(\.id))"
+        )
+
+        let fallbackCatalog = [zebra, safariDup, alpha, beta]
+        let fallbackRecs = recommendedApps(from: fallbackCatalog, history: emptyHistory, frequentLimit: 9, totalLimit: 7, now: now)
+        try expect(fallbackRecs.defaults.map(\.id) == [safariDup.id, alpha.id, beta.id, zebra.id],
+                   "Expected built-in apps followed by alphabetical fallback; got \(fallbackRecs.defaults.map(\.id))")
+
+        // 3. Partial frequent apps fill remaining slots up to totalLimit with deduplicated defaults.
+        var partialHistory = UsageHistory()
+        partialHistory.record(alpha.id, for: SearchRequest("al"), now: now.addingTimeInterval(-600))
+        partialHistory.record(slack.id, for: SearchRequest("sl"), now: now.addingTimeInterval(-300))
+        partialHistory.record(slack.id, for: SearchRequest("sl"), now: now.addingTimeInterval(-100))
+
+        let mixedRecs = recommendedApps(from: partialCatalog, history: partialHistory, frequentLimit: 9, totalLimit: 7, now: now)
+        try expect(mixedRecs.frequent.map(\.id) == [slack.id, alpha.id],
+                   "Frequent apps should be sorted by frecency; got \(mixedRecs.frequent.map(\.id))")
+        try expect(
+            mixedRecs.defaults.map(\.id) == [preview.id, terminal.id, finder.id, safariDup.id, notes.id],
+            "Defaults should fill remaining 5 slots without duplicating frequent apps; got \(mixedRecs.defaults.map(\.id))"
+        )
+
+        // 4. Full frequent apps (>= totalLimit) returns up to frequentLimit with empty defaults.
+        let fullCatalog = [finder, safariDup, notes, terminal, mail, preview, slack, alpha, beta, gamma, delta, zebra]
+        var fullHistory = UsageHistory()
+        for (index, item) in fullCatalog.prefix(10).enumerated() {
+            let launches = 10 - index
+            for step in 0..<launches {
+                let offset = Double(-(launches - 1 - step) * 60)
+                fullHistory.record(item.id, for: SearchRequest(""), now: now.addingTimeInterval(offset))
+            }
+        }
+        let fullRecs = recommendedApps(from: fullCatalog, history: fullHistory, frequentLimit: 9, totalLimit: 7, now: now)
+        try expect(fullRecs.frequent.map(\.id) == fullCatalog.prefix(9).map(\.id),
+                   "Expected top 9 frequent apps; got \(fullRecs.frequent.map(\.id))")
+        try expect(fullRecs.defaults.isEmpty, "Defaults should be empty when frequent apps meet or exceed totalLimit")
+
+        // 5. Empty SearchRequest("") promotes an app into frequent without storing a keyword choice.
+        var emptyQueryHistory = UsageHistory()
+        emptyQueryHistory.record(gamma.id, for: SearchRequest(""), rememberKeywords: true, now: now)
+        let emptyQueryRecs = recommendedApps(from: [alpha, gamma], history: emptyQueryHistory, frequentLimit: 9, totalLimit: 7, now: now)
+        try expect(emptyQueryRecs.frequent.map(\.id) == [gamma.id],
+                   "Empty SearchRequest should still record app into frequent recommendations")
+        try expect(emptyQueryHistory.preference(for: SearchRequest(""), now: now) == nil,
+                   "Empty SearchRequest should not record a keyword choice")
+
+        // 6. Uninstalled apps in history are omitted; expired or cleared history falls back to defaults.
+        var missingAppHistory = UsageHistory()
+        missingAppHistory.record("app:com.example.Uninstalled", for: SearchRequest("uninstalled"), now: now.addingTimeInterval(-10))
+        missingAppHistory.record(beta.id, for: SearchRequest("beta"), now: now.addingTimeInterval(-200))
+        let filteredRecs = recommendedApps(from: [alpha, beta, finder], history: missingAppHistory, frequentLimit: 9, totalLimit: 7, now: now)
+        try expect(filteredRecs.frequent.map(\.id) == [beta.id],
+                   "Uninstalled apps in history should not appear in frequent recommendations")
+
+        let expiredTime = now.addingTimeInterval(40 * 24 * 60 * 60)
+        let expiredRecs = recommendedApps(from: [alpha, beta, finder], history: missingAppHistory, frequentLimit: 9, totalLimit: 7, now: expiredTime)
+        try expect(expiredRecs.frequent.isEmpty, "Expired usage history should yield no frequent apps")
+        try expect(expiredRecs.defaults.map(\.id) == [finder.id, alpha.id, beta.id],
+                   "Expired usage history should fall back to defaults")
+
+        var clearedHistory = missingAppHistory
+        clearedHistory.clear()
+        let clearedRecs = recommendedApps(from: [alpha, beta, finder], history: clearedHistory, frequentLimit: 9, totalLimit: 7, now: now)
+        try expect(clearedRecs.frequent.isEmpty && clearedRecs.defaults.map(\.id) == [finder.id, alpha.id, beta.id],
+                   "Cleared usage history should fall back to defaults")
+
+        // 7. Strict weak ordering: output must be independent of input catalog order.
+        let tieCatalog = [
+            entry("tie1", "Notes", lastUsed: now.addingTimeInterval(-100)),
+            entry("tie2", "Notebook", lastUsed: now.addingTimeInterval(-100)),
+            entry("tie3", "Alpha"),
+            entry("tie4", "Beta"),
+            finder,
+            safariDup,
+        ]
+        var tieHistory = UsageHistory()
+        tieHistory.record("app:tie3", for: SearchRequest(""), now: now.addingTimeInterval(-50))
+        tieHistory.record("app:tie4", for: SearchRequest(""), now: now.addingTimeInterval(-50))
+        let forwardRecs = recommendedApps(from: tieCatalog, history: tieHistory, frequentLimit: 9, totalLimit: 7, now: now)
+        let reverseRecs = recommendedApps(from: tieCatalog.reversed(), history: tieHistory, frequentLimit: 9, totalLimit: 7, now: now)
+        try expect(forwardRecs.frequent.map(\.id) == reverseRecs.frequent.map(\.id),
+                   "Frequent ordering must be independent of input order")
+        try expect(forwardRecs.defaults.map(\.id) == reverseRecs.defaults.map(\.id),
+                   "Default ordering must be independent of input order")
     }
 }
