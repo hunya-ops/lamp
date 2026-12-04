@@ -139,14 +139,11 @@ jobs:
 
       - name: Clean up signing keychain
         if: always()
+        timeout-minutes: 2
         run: |
-          rm -f "$RUNNER_TEMP/lamp-signing.p12"
-          if [[ -f "$RUNNER_TEMP/lamp-signing.pem" ]]; then
-            sudo security remove-trusted-cert -d "$RUNNER_TEMP/lamp-signing.pem" >/dev/null 2>&1 || true
-            rm -f "$RUNNER_TEMP/lamp-signing.pem"
-          fi
+          rm -f "$RUNNER_TEMP/lamp-signing.p12" "$RUNNER_TEMP/lamp-signing.pem"
           if [[ -f "$RUNNER_TEMP/lamp-signing.keychain-db" ]]; then
-            security delete-keychain "$RUNNER_TEMP/lamp-signing.keychain-db" >/dev/null 2>&1 || true
+            security delete-keychain "$RUNNER_TEMP/lamp-signing.keychain-db" || true
           fi
 
   release:
