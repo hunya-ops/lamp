@@ -11,6 +11,7 @@ if (( ${#arch_list[@]} == 0 )); then
 fi
 
 codesign_identity=${CODESIGN_IDENTITY:-"-"}
+codesign_keychain=${CODESIGN_KEYCHAIN:-""}
 plist="$project_dir/Info.plist"
 app_name="$(plutil -extract CFBundleName raw -o - "$plist").app"
 executable=$(plutil -extract CFBundleExecutable raw -o - "$plist")
@@ -47,7 +48,11 @@ else
     lipo -create "${slices[@]}" -output "$output_binary"
 fi
 
-codesign --force --sign "$codesign_identity" "$app"
+codesign_args=(--force --sign "$codesign_identity")
+if [[ -n "$codesign_keychain" ]]; then
+    codesign_args+=(--keychain "$codesign_keychain")
+fi
+codesign "${codesign_args[@]}" "$app"
 codesign --verify --strict "$app"
 
 target_app="$output_dir/$app_name"

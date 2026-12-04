@@ -35,12 +35,92 @@ jobs:
       - name: Run unit tests
         run: ./test.sh
 
+      - name: Import signing certificate
+        id: codesign
+        env:
+          CODESIGN_CERT_P12_BASE64: ${{ secrets.CODESIGN_CERT_P12_BASE64 }}
+          CODESIGN_CERT_PASSWORD: ${{ secrets.CODESIGN_CERT_PASSWORD }}
+        run: |
+          if [[ -z "$CODESIGN_CERT_P12_BASE64" && -z "$CODESIGN_CERT_PASSWORD" ]]; then
+            echo "No signing certificate secrets configured; using ad-hoc signing (-)."
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -z "$CODESIGN_CERT_P12_BASE64" || -z "$CODESIGN_CERT_PASSWORD" ]]; then
+            echo "::error::Both CODESIGN_CERT_P12_BASE64 and CODESIGN_CERT_PASSWORD must be set together."
+            exit 1
+          fi
+
+          keychain_path="$RUNNER_TEMP/lamp-signing.keychain-db"
+          cert_p12="$RUNNER_TEMP/lamp-signing.p12"
+          cert_pem="$RUNNER_TEMP/lamp-signing.pem"
+          keychain_password=$(openssl rand -hex 24)
+          echo "::add-mask::$keychain_password"
+
+          printf '%s' "$CODESIGN_CERT_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$cert_p12"
+          chmod 600 "$cert_p12"
+
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+
+          security import "$cert_p12" \
+            -P "$CODESIGN_CERT_PASSWORD" \
+            -A \
+            -f pkcs12 \
+            -k "$keychain_path"
+
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$keychain_password" \
+            "$keychain_path"
+
+          existing_keychains=()
+          while IFS= read -r line; do
+            kc=$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"(.*)"[[:space:]]*$/\1/')
+            [[ -n "$kc" ]] && existing_keychains+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain_path" ${existing_keychains[@]+"${existing_keychains[@]}"}
+
+          identity=$(security find-identity -v -p codesigning "$keychain_path" | awk '$1 == "1)" && $2 ~ /^[0-9A-Fa-f]{40}$/ && !found { print $2; found=1 }')
+          if [[ -z "$identity" ]]; then
+            echo "No Apple-trusted codesigning identity found; trusting imported self-signed certificate for code signing."
+            security find-certificate -a -p "$keychain_path" > "$cert_pem"
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$cert_pem"
+            identity=$(security find-identity -v -p codesigning "$keychain_path" | awk '$1 == "1)" && $2 ~ /^[0-9A-Fa-f]{40}$/ && !found { print $2; found=1 }')
+          fi
+
+          if [[ -z "$identity" ]]; then
+            echo "::error::Failed to locate a valid codesigning identity in the imported .p12 certificate."
+            security find-identity -p codesigning "$keychain_path" || true
+            exit 1
+          fi
+
+          echo "Using codesigning identity: $identity"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          echo "keychain=$keychain_path" >> "$GITHUB_OUTPUT"
+          echo "mode=certificate" >> "$GITHUB_OUTPUT"
+          rm -f "$cert_p12"
+
       - name: Build universal app bundle
         env:
           ARCHS: arm64 x86_64
+          CODESIGN_IDENTITY: ${{ steps.codesign.outputs.identity }}
+          CODESIGN_KEYCHAIN: ${{ steps.codesign.outputs.keychain }}
+          CODESIGN_MODE: ${{ steps.codesign.outputs.mode }}
         run: |
           ./build.sh dist
           lipo -info dist/Lamp.app/Contents/MacOS/Lamp
+          codesign -dv --verbose=2 dist/Lamp.app
+          req=$(codesign -d -r - dist/Lamp.app 2>&1)
+          printf '%s\n' "$req"
+          if [[ "$CODESIGN_MODE" == "certificate" ]] && grep -q 'cdhash' <<< "$req"; then
+            echo "::error::Expected certificate-based designated requirement, got cdhash."
+            exit 1
+          fi
 
       - name: Package zip and checksum
         run: |
@@ -56,6 +136,18 @@ jobs:
             dist/Lamp-macos-universal.zip
             dist/SHA256SUMS.txt
           retention-days: 30
+
+      - name: Clean up signing keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/lamp-signing.p12"
+          if [[ -f "$RUNNER_TEMP/lamp-signing.pem" ]]; then
+            sudo security remove-trusted-cert -d "$RUNNER_TEMP/lamp-signing.pem" >/dev/null 2>&1 || true
+            rm -f "$RUNNER_TEMP/lamp-signing.pem"
+          fi
+          if [[ -f "$RUNNER_TEMP/lamp-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/lamp-signing.keychain-db" >/dev/null 2>&1 || true
+          fi
 
   release:
     needs: build
