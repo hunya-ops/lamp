@@ -1,27 +1,28 @@
-name: Build Lamp
+name: Release Lamp
 
 on:
   push:
-    branches:
-      - main
     tags:
-      - "v*"
-  pull_request:
-    branches:
-      - main
+      - "v[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 15
+    outputs:
+      artifact_name: ${{ steps.version.outputs.artifact_name }}
+      zip_name: ${{ steps.version.outputs.zip_name }}
+      version_label: ${{ steps.version.outputs.version_label }}
+      build_version: ${{ steps.version.outputs.build_version }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
 
     steps:
       - name: Checkout repository
@@ -31,6 +32,60 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk macosx swiftc --version
+
+      - name: Resolve and validate version
+        id: version
+        run: |
+          set -euo pipefail
+          short_version=$(plutil -extract CFBundleShortVersionString raw -o - Info.plist)
+          build_version=$(plutil -extract CFBundleVersion raw -o - Info.plist)
+
+          short_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
+          build_pattern='^[1-9][0-9]*$'
+          if [[ ! "$short_version" =~ $short_pattern ]]; then
+            echo "::error::CFBundleShortVersionString must follow MAJOR.MINOR.PATCH (got '$short_version')."
+            exit 1
+          fi
+          if [[ ! "$build_version" =~ $build_pattern ]]; then
+            echo "::error::CFBundleVersion must be a positive integer (got '$build_version')."
+            exit 1
+          fi
+
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"
+            tag_pattern='^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+            if [[ ! "$tag" =~ $tag_pattern ]]; then
+              echo "::error::Release tag must follow vMAJOR.MINOR.PATCH[-prerelease] (got '$tag')."
+              exit 1
+            fi
+            base_version="${BASH_REMATCH[1]}"
+            if [[ "$base_version" != "$short_version" ]]; then
+              echo "::error::Tag version '$base_version' does not match Info.plist CFBundleShortVersionString '$short_version'."
+              exit 1
+            fi
+            version_label="${tag#v}"
+            if [[ "$tag" == *-* ]]; then
+              is_prerelease="true"
+            else
+              is_prerelease="false"
+            fi
+          else
+            short_sha="${GITHUB_SHA:0:7}"
+            version_label="${short_version}-dev-${short_sha}"
+            is_prerelease="false"
+          fi
+
+          artifact_name="Lamp-${version_label}-macos-universal"
+          zip_name="${artifact_name}.zip"
+
+          echo "Resolved version: $version_label (build $build_version, prerelease=$is_prerelease)"
+          {
+            echo "artifact_name=$artifact_name"
+            echo "zip_name=$zip_name"
+            echo "version_label=$version_label"
+            echo "build_version=$build_version"
+            echo "is_prerelease=$is_prerelease"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Run unit tests
         run: ./test.sh
@@ -123,17 +178,19 @@ jobs:
           fi
 
       - name: Package zip and checksum
+        env:
+          ZIP_NAME: ${{ steps.version.outputs.zip_name }}
         run: |
-          ditto -c -k --sequesterRsrc --keepParent dist/Lamp.app dist/Lamp-macos-universal.zip
-          (cd dist && shasum -a 256 Lamp-macos-universal.zip > SHA256SUMS.txt)
+          ditto -c -k --sequesterRsrc --keepParent dist/Lamp.app "dist/$ZIP_NAME"
+          (cd dist && shasum -a 256 "$ZIP_NAME" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Lamp-macos-universal
+          name: ${{ steps.version.outputs.artifact_name }}
           path: |
-            dist/Lamp-macos-universal.zip
+            dist/${{ steps.version.outputs.zip_name }}
             dist/SHA256SUMS.txt
           retention-days: 30
 
@@ -150,7 +207,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
 
@@ -158,38 +215,31 @@ jobs:
       - name: Download build artifact
         uses: actions/download-artifact@v4
         with:
-          name: Lamp-macos-universal
+          name: ${{ needs.build.outputs.artifact_name }}
           path: dist
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+          VERSION_LABEL: ${{ needs.build.outputs.version_label }}
+          BUILD_VERSION: ${{ needs.build.outputs.build_version }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
         run: |
+          set -euo pipefail
           ls -la dist
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            tag="$GITHUB_REF_NAME"
-            if gh release view "$tag" >/dev/null 2>&1; then
-              gh release upload "$tag" dist/Lamp-macos-universal.zip dist/SHA256SUMS.txt --clobber
-            else
-              gh release create "$tag" dist/Lamp-macos-universal.zip dist/SHA256SUMS.txt \
-                --title "Lamp $tag" \
-                --generate-notes \
-                --latest
-            fi
+          tag="$GITHUB_REF_NAME"
+          notes=$(printf -- '- Version: `%s` (Build `%s`)\n- Commit: `%s`\n- Platform: macOS 14.0+ (Universal: Apple Silicon & Intel)\n\n### SHA-256\n\n```\n%s\n```' \
+            "$VERSION_LABEL" "$BUILD_VERSION" "$GITHUB_SHA" "$(cat dist/SHA256SUMS.txt)")
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "dist/$ZIP_NAME" dist/SHA256SUMS.txt --clobber
           else
-            notes=$(printf 'Commit: `%s`\n\n```\n%s\n```' "$GITHUB_SHA" "$(cat dist/SHA256SUMS.txt)")
-            if gh release view latest >/dev/null 2>&1; then
-              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
-                -f sha="$GITHUB_SHA" \
-                -F force=true
-              gh release upload latest dist/Lamp-macos-universal.zip dist/SHA256SUMS.txt --clobber
-              gh release edit latest --title "Lamp Latest" --notes "$notes"
+            release_flags=(--verify-tag --title "Lamp $tag" --generate-notes --notes "$notes")
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              release_flags+=(--prerelease)
             else
-              gh release create latest dist/Lamp-macos-universal.zip dist/SHA256SUMS.txt \
-                --target "$GITHUB_SHA" \
-                --title "Lamp Latest" \
-                --notes "$notes" \
-                --latest
+              release_flags+=(--latest)
             fi
+            gh release create "$tag" "dist/$ZIP_NAME" dist/SHA256SUMS.txt "${release_flags[@]}"
           fi

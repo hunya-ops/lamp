@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    runs-on: macos-15
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk macosx swiftc --version
+
+      - name: Validate Info.plist version fields
+        run: |
+          set -euo pipefail
+          short_version=$(plutil -extract CFBundleShortVersionString raw -o - Info.plist)
+          build_version=$(plutil -extract CFBundleVersion raw -o - Info.plist)
+          echo "CFBundleShortVersionString=$short_version"
+          echo "CFBundleVersion=$build_version"
+          short_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
+          build_pattern='^[1-9][0-9]*$'
+          if [[ ! "$short_version" =~ $short_pattern ]]; then
+            echo "::error::CFBundleShortVersionString must follow MAJOR.MINOR.PATCH (got '$short_version')."
+            exit 1
+          fi
+          if [[ ! "$build_version" =~ $build_pattern ]]; then
+            echo "::error::CFBundleVersion must be a positive integer (got '$build_version')."
+            exit 1
+          fi
+
+      - name: Run unit tests
+        run: ./test.sh
+
+      - name: Verify app compilation
+        run: |
+          ./build.sh dist
+          codesign --verify --strict dist/Lamp.app
