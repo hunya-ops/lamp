@@ -101,7 +101,7 @@
 环境要求：**macOS 14.0+** 与 **Xcode Command Line Tools**（支持 Swift 6 的 `swiftc`）。
 
 ```bash
-# 运行单元测试（Ranking、Shortcut、CrashLogger、Calculator）
+# 运行单元测试（Ranking、Shortcut、CrashLogger、Calculator、CatalogSearch）
 ./test.sh
 
 # 构建当前架构的 Lamp.app（输出到仓库根目录）
@@ -116,6 +116,7 @@ ARCHS="arm64 x86_64" ./build.sh dist
 ## 数据与权限
 
 - **搜索历史与偏好**：使用频次与关键词偏好保存在 `~/Library/Application Support/local.lamp/usage.json`，常规偏好由系统 `UserDefaults` 管理；可通过菜单栏 **「记住关键词选择」** 与 **「清除搜索记录」** 控制或清空。
+- 从 1.0.1 起，历史记录按应用标识和实际安装路径区分副本。移动应用后，新位置会重新累计使用频次。升级时能唯一确定副本的旧记录会自动迁移，无法确定的记录会保留在本地，暂不参与排序。
 - **运行与崩溃日志**：保存在 `~/Library/Logs/Lamp/`（包含滚动日志 `lamp.log` 与崩溃报告 `crash-*.log`，最多保留 20 份崩溃日志），可在菜单栏 **「打开日志目录」** 一键打开。
 - **系统权限**：使用普通组合键（如 `⌥ 空格`）无需额外权限；仅当设置了**双击修饰键**（如双击 `⌘`）时，需要授予 macOS「隐私与安全性 → 输入监控」权限以监听全局修饰键事件。
 
@@ -165,17 +166,22 @@ Lamp 采用 [语义化版本 2.0.0（SemVer）](https://semver.org/lang/zh-CN/)�
 │   └── Lamp.png                # README 展示图标
 ├── Sources/
 │   ├── AppCatalog.swift        # 应用目录扫描、拼音别名生成与目录监听
-│   ├── Calculator.swift        # 词法/语法分析、高精度计算、函数与进制转换
+│   ├── Calculator.swift        # 表达式解析、数值计算与函数
+│   ├── CalculatorLexer.swift   # 输入归一化与词法分析
+│   ├── CalculatorFormatting.swift # 结果格式化与进制转换
 │   ├── CrashLogger.swift       # 运行日志、异常与信号崩溃捕获
 │   ├── GlobalHotKey.swift      # 全局热键与双击修饰键监听
 │   ├── LampGlyph.swift         # 矢量台灯图标绘制
 │   ├── LampTheme.swift         # 浅色/深色动态主题与键帽组件
 │   ├── Launcher.swift          # 主面板、状态栏菜单、搜索与结果交互
+│   ├── LauncherViews.swift     # 面板、输入框与结果视图
 │   ├── Ranking.swift           # 文本匹配、高亮、使用历史与推荐排序
+│   ├── SearchController.swift  # 后台搜索与键盘操作同步
 │   ├── Shortcut.swift          # 快捷键模型、双击检测与录制状态机
 │   └── ShortcutRecorder.swift  # 快捷键录制窗口
 ├── Tests/
 │   ├── CalculatorTests.swift   # 计算器单元测试
+│   ├── CatalogSearchTests.swift # 目录刷新、历史迁移与异步搜索测试
 │   ├── CrashLoggerTests.swift  # 日志与崩溃报告单元测试
 │   ├── RankingTests.swift      # 搜索匹配与排序单元测试
 │   └── ShortcutTests.swift     # 快捷键与双击状态机单元测试

@@ -37,8 +37,20 @@ xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
     -module-cache-path "$stage_dir/module-cache" \
     -target "$machine_arch-apple-macosx14.0" \
-    "$project_dir/Sources/Calculator.swift" \
+    "$project_dir"/Sources/Calculator*.swift \
     "$project_dir/Tests/CalculatorTests.swift" \
     -o "$stage_dir/CalculatorTests"
 
 "$stage_dir/CalculatorTests"
+
+xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
+    -module-cache-path "$stage_dir/module-cache" \
+    -target "$machine_arch-apple-macosx14.0" \
+    "$project_dir/Sources/AppCatalog.swift" \
+    "$project_dir/Sources/Ranking.swift" \
+    "$project_dir"/Sources/Calculator*.swift \
+    "$project_dir/Sources/SearchController.swift" \
+    "$project_dir/Tests/CatalogSearchTests.swift" \
+    -o "$stage_dir/CatalogSearchTests"
+
+"$stage_dir/CatalogSearchTests"

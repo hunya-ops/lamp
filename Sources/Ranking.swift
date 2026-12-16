@@ -108,6 +108,11 @@ struct MatchHighlight: Equatable, Sendable {
 
 struct AppEntry: Sendable {
     let id: String
+    // Older history keys and diagnostics identify a bundle without its install path.
+    var bundleKey: String {
+        guard let separator = id.range(of: ":/") else { return id }
+        return String(id[..<separator.lowerBound])
+    }
     let title: String
     let url: URL
     let lastUsed: Date?
@@ -127,7 +132,8 @@ struct AppEntry: Sendable {
         self.title = title
         self.url = url
         self.lastUsed = lastUsed
-        self.titleSearch = SearchName(title)
+        let titleSearch = SearchName(title)
+        self.titleSearch = titleSearch
 
         let foldedTitle = folded(title)
         var seenDisplay = Set<String>()
@@ -143,14 +149,14 @@ struct AppEntry: Sendable {
         }
         self.displayAliasSearches = displaySearches
 
-        var unique: [String] = []
-        var seen = Set<String>()
-        for candidate in [title] + aliases + pinyinAliases where !candidate.isEmpty {
+        var indexed = [titleSearch]
+        var seen: Set<String> = [title]
+        for candidate in aliases + pinyinAliases where !candidate.isEmpty {
             if seen.insert(candidate).inserted {
-                unique.append(candidate)
+                indexed.append(displaySearches.first { $0.original == candidate } ?? SearchName(candidate))
             }
         }
-        names = unique.map(SearchName.init)
+        names = indexed
     }
 
     func matchScore(for request: SearchRequest) -> MatchScore? {
@@ -673,6 +679,32 @@ struct UsageHistory: Codable, Sendable {
         try container.encode(choices, forKey: .choices)
     }
 
+    mutating func migrateBundleKeys(using apps: [AppEntry]) -> Bool {
+        guard !isEmpty else { return false }
+        let keys = Set(stats.keys).union(choices.values.map(\.itemID))
+        var replacements: [String: String] = [:]
+        for app in apps {
+            let key = app.bundleKey
+            guard key != app.id, keys.contains(key) else { continue }
+            // A legacy key was assigned by enumeration order. If ambiguous, keep
+            // its data separate even if one copy disappears on the next scan.
+            if replacements[key] != nil || keys.contains(app.id) {
+                replacements[key] = key + ":unresolved"
+            } else {
+                replacements[key] = app.id
+            }
+        }
+        guard !replacements.isEmpty else { return false }
+        for (old, new) in replacements {
+            if let previous = stats.removeValue(forKey: old) { stats[new] = previous }
+        }
+        choices = choices.mapValues { choice in
+            guard let new = replacements[choice.itemID] else { return choice }
+            return Choice(itemID: new, date: choice.date)
+        }
+        return true
+    }
+
     mutating func record(_ itemID: String, for request: SearchRequest, rememberKeywords: Bool = true, now: Date = .now) {
         stats = stats.filter { $0.value.decayedScore(at: now, halfLife: Self.halfLife) >= Self.minScore }
         choices = choices.filter { now.timeIntervalSince($0.value.date) <= Self.choiceSpan }
@@ -717,38 +749,62 @@ struct UsageHistory: Codable, Sendable {
 }
 
 private struct RankedEntry {
-    let entry: AppEntry
+    let index: Int
     let preferred: Bool
     let match: MatchScore
     let scoreBucket: Int
     let last: Date
 }
 
-func ranked(_ entries: [AppEntry], for request: SearchRequest, history: UsageHistory,
-            rememberKeywords: Bool, now: Date = .now) -> [AppEntry] {
-    guard !request.tokens.isEmpty else { return [] }
-    let preferred = rememberKeywords ? history.preference(for: request, now: now) : nil
-    let matches = entries.compactMap { entry -> RankedEntry? in
-        guard let match = entry.matchScore(for: request) else { return nil }
-        let usage = history.usage(of: entry.id, now: now)
-        let scoreBucket = Int((usage.score * 100).rounded())
-        return RankedEntry(entry: entry, preferred: entry.id == preferred, match: match,
-                           scoreBucket: scoreBucket, last: usage.last)
-    }
+private func usageBucket(_ score: Double) -> Int {
+    Int(exactly: (score * 100).rounded()) ?? Int.max
+}
 
-    return matches.sorted { first, second in
+func ranked(_ entries: [AppEntry], for request: SearchRequest, history: UsageHistory,
+            rememberKeywords: Bool, now: Date = .now, limit: Int? = nil) -> [AppEntry] {
+    guard !request.tokens.isEmpty, (limit ?? Int.max) > 0 else { return [] }
+    let preferred = rememberKeywords ? history.preference(for: request, now: now) : nil
+
+    func comesFirst(_ first: RankedEntry, _ second: RankedEntry) -> Bool {
         if first.preferred != second.preferred { return first.preferred }
         if first.match.tier != second.match.tier { return first.match.tier < second.match.tier }
         if first.scoreBucket != second.scoreBucket { return first.scoreBucket > second.scoreBucket }
         if first.match.detail != second.match.detail { return first.match.detail < second.match.detail }
         if first.last != second.last { return first.last > second.last }
-        let firstUsed = first.entry.lastUsed ?? .distantPast
-        let secondUsed = second.entry.lastUsed ?? .distantPast
+        let lhs = entries[first.index], rhs = entries[second.index]
+        let firstUsed = lhs.lastUsed ?? .distantPast
+        let secondUsed = rhs.lastUsed ?? .distantPast
         if firstUsed != secondUsed { return firstUsed > secondUsed }
-        let order = first.entry.title.localizedStandardCompare(second.entry.title)
+        let order = lhs.title.localizedStandardCompare(rhs.title)
         if order != .orderedSame { return order == .orderedAscending }
-        return first.entry.id < second.entry.id
-    }.map(\.entry)
+        return lhs.id < rhs.id
+    }
+
+    var matches: [RankedEntry] = []
+    for (index, entry) in entries.enumerated() {
+        if Task.isCancelled { return [] }
+        guard let match = entry.matchScore(for: request) else { continue }
+        let usage = history.usage(of: entry.id, now: now)
+        let candidate = RankedEntry(index: index, preferred: entry.id == preferred, match: match,
+                                    scoreBucket: usageBucket(usage.score), last: usage.last)
+        guard let limit else {
+            matches.append(candidate)
+            continue
+        }
+        // Keep only the best visible rows, preserving input order for equal scores.
+        if matches.count == limit, let last = matches.last {
+            guard comesFirst(candidate, last) else { continue }
+            matches.removeLast()
+        }
+        var lower = 0, upper = matches.count
+        while lower < upper {
+            let mid = (lower + upper) / 2
+            if comesFirst(candidate, matches[mid]) { upper = mid } else { lower = mid + 1 }
+        }
+        matches.insert(candidate, at: lower)
+    }
+    if limit == nil { matches.sort(by: comesFirst) }
+    return matches.map { entries[$0.index] }
 }
 
 let defaultRecommendationBundleIDs: [String] = [
@@ -809,7 +865,7 @@ func recommendedApps(
         let candidates = entries.compactMap { entry -> FrequentCandidate? in
             let usage = history.usage(of: entry.id, now: now)
             guard usage.score > 0 else { return nil }
-            let scoreBucket = Int((usage.score * 100).rounded())
+            let scoreBucket = usageBucket(usage.score)
             return FrequentCandidate(entry: entry, scoreBucket: scoreBucket, last: usage.last)
         }
         frequent = Array(candidates.sorted { first, second in

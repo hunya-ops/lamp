@@ -1,21 +1,21 @@
 import CoreServices
-import Darwin
 import Foundation
 
 enum AppCatalog {
-    private static let maxDirectoryDepth = 2
-
     static func applicationDirectories() -> [URL] {
         FileManager.default.urls(for: .applicationDirectory, in: [.localDomainMask, .userDomainMask, .systemDomainMask])
             + [URL(fileURLWithPath: "/System/Library/CoreServices/Applications", isDirectory: true)]
     }
 
     static func load(running: [URL], excluding ownID: String?) -> [AppEntry] {
-        let manager = FileManager.default
         let finder = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
-        var candidates: [(url: URL, fromDirectory: Bool)] = [(finder, true)]
+        return scan(directories: applicationDirectories(), running: [finder] + running, excluding: ownID)
+    }
 
-        for directory in applicationDirectories() {
+    static func scan(directories: [URL], running: [URL], excluding ownID: String?) -> [AppEntry] {
+        let manager = FileManager.default
+        var candidates: [URL] = []
+        for directory in directories {
             guard let files = manager.enumerator(
                 at: directory,
                 includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
@@ -24,22 +24,16 @@ enum AppCatalog {
             for case let url as URL in files {
                 if url.pathExtension.lowercased() == "app" {
                     files.skipDescendants()
-                    candidates.append((url, true))
-                } else if files.level >= maxDirectoryDepth {
-                    files.skipDescendants()
+                    candidates.append(url)
                 }
             }
         }
 
-        for url in running {
-            candidates.append((url, false))
-        }
-
+        candidates.append(contentsOf: running)
         var seenPaths = Set<String>()
-        var seenBundleIDs: [String: Int] = [:]
         var entries: [AppEntry] = []
 
-        for (url, fromDirectory) in candidates {
+        for url in candidates {
             let resolvedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
             guard seenPaths.insert(resolvedPath).inserted else { continue }
 
@@ -52,11 +46,8 @@ enum AppCatalog {
             let directExec = url.appendingPathComponent(executable).path
             guard manager.fileExists(atPath: macOSExec) || manager.fileExists(atPath: directExec) else { continue }
 
-            let priorCount = seenBundleIDs[bundleID, default: 0]
-            if !fromDirectory && priorCount > 0 { continue }
-            seenBundleIDs[bundleID] = priorCount + 1
-
-            let entryID = priorCount == 0 ? "app:\(bundleID)" : "app:\(bundleID):\(resolvedPath)"
+            // A second installation must not change the identity of the first one.
+            let entryID = "app:\(bundleID):\(resolvedPath)"
             let filename = url.deletingPathExtension().lastPathComponent
             let finderName = nonEmpty(stripAppExtension(manager.displayName(atPath: url.path)))
             let infoDisplayName = nonEmpty(info["CFBundleDisplayName"] as? String)
@@ -124,85 +115,81 @@ enum AppCatalog {
     }
 }
 
-@MainActor
+struct CatalogRefresh {
+    private(set) var lastScan: Date?
+    private var dirty = true
+    private var scanning = false
+
+    mutating func invalidate() {
+        dirty = true
+    }
+
+    mutating func begin(now: Date = .now) -> Bool {
+        guard !scanning else { return false }
+        if !dirty, let lastScan, now.timeIntervalSince(lastScan) < 300 { return false }
+        dirty = false
+        scanning = true
+        return true
+    }
+
+    // Invalidations during a scan are coalesced into a single follow-up.
+    mutating func finish(now: Date = .now) -> Bool {
+        scanning = false
+        lastScan = now
+        return dirty
+    }
+}
+
+// One recursive stream covers new subdirectories as well as existing ones.
 final class AppCatalogWatcher {
-    private static let maxWatchedDirectories = 24
+    private final class Handler: Sendable {
+        let notify: @MainActor @Sendable () -> Void
 
-    private let onChange: @MainActor () -> Void
-    private nonisolated(unsafe) var sources: [any DispatchSourceFileSystemObject] = []
+        init(_ notify: @escaping @MainActor @Sendable () -> Void) {
+            self.notify = notify
+        }
+    }
 
-    init(onChange: @escaping @MainActor () -> Void) {
-        self.onChange = onChange
+    private let stream: FSEventStreamRef
+
+    init?(directories: [URL] = AppCatalog.applicationDirectories(),
+          onChange: @escaping @MainActor @Sendable () -> Void) {
+        let handler = Handler(onChange)
+        var context = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(handler).toOpaque(),
+            retain: { pointer in
+                if let pointer { _ = Unmanaged<Handler>.fromOpaque(pointer).retain() }
+                return pointer
+            },
+            release: { pointer in
+                if let pointer { Unmanaged<Handler>.fromOpaque(pointer).release() }
+            },
+            copyDescription: nil
+        )
+        let paths = directories.map(\.path) as CFArray
+        let callback: FSEventStreamCallback = { _, info, _, _, _, _ in
+            guard let info else { return }
+            let handler = Unmanaged<Handler>.fromOpaque(info).takeUnretainedValue()
+            Task { @MainActor in handler.notify() }
+        }
+        guard let stream = withExtendedLifetime(handler, {
+            FSEventStreamCreate(nil, callback, &context, paths,
+                                FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.5,
+                                FSEventStreamCreateFlags(kFSEventStreamCreateFlagNone))
+        }) else { return nil }
+        FSEventStreamSetDispatchQueue(stream, .main)
+        guard FSEventStreamStart(stream) else {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            return nil
+        }
+        self.stream = stream
     }
 
     deinit {
-        for source in sources {
-            source.cancel()
-        }
-    }
-
-    func start() {
-        stop()
-
-        let manager = FileManager.default
-        var directories: [URL] = []
-        var seenPaths = Set<String>()
-
-        func appendDirectory(_ url: URL) {
-            guard directories.count < Self.maxWatchedDirectories else { return }
-            let path = url.standardizedFileURL.path
-            var isDirectory: ObjCBool = false
-            guard manager.fileExists(atPath: path, isDirectory: &isDirectory),
-                  isDirectory.boolValue,
-                  seenPaths.insert(path).inserted else { return }
-            directories.append(url)
-        }
-
-        let roots = AppCatalog.applicationDirectories()
-        for root in roots {
-            appendDirectory(root)
-        }
-
-        for root in roots {
-            guard directories.count < Self.maxWatchedDirectories else { break }
-            guard let children = try? manager.contentsOfDirectory(
-                at: root,
-                includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            for child in children where child.pathExtension.lowercased() != "app" {
-                let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-                if values?.isDirectory == true && values?.isPackage != true {
-                    appendDirectory(child)
-                }
-            }
-        }
-
-        for directory in directories {
-            let fd = Darwin.open(directory.path, O_EVTONLY)
-            guard fd >= 0 else { continue }
-            let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: fd,
-                eventMask: [.write, .delete, .rename, .extend, .attrib],
-                queue: .main
-            )
-            source.setEventHandler { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.onChange()
-                }
-            }
-            source.setCancelHandler {
-                Darwin.close(fd)
-            }
-            sources.append(source)
-            source.resume()
-        }
-    }
-
-    func stop() {
-        for source in sources {
-            source.cancel()
-        }
-        sources.removeAll()
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
     }
 }

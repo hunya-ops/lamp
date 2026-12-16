@@ -29,6 +29,7 @@ enum RankingTests {
             try testFuzzyBoundaryScoring()
             try testFrecencyAndLegacyMigration()
             try testStrictWeakOrderingStability()
+            try testLimitedRanking()
             try testIMEMarkedTextNormalizationAndSearch()
             try testMatchHighlightAndHistoryEmpty()
             try testEmptyQueryRecommendations()
@@ -36,6 +37,25 @@ enum RankingTests {
         } catch {
             fputs("RankingTests failed: \(error)\n", stderr)
             exit(1)
+        }
+    }
+
+    private static func testLimitedRanking() throws {
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        let apps = (0..<500).reversed().map { i in
+            entry("test.\(i)", "Utility \(i % 125)", aliases: ["Tool \(i)"])
+        }
+        var history = UsageHistory()
+        for i in stride(from: 0, to: apps.count, by: 17) {
+            history.record(apps[i].id, for: SearchRequest("ut"), now: now)
+        }
+        for term in ["ut", "utility 2", "tool", "uti", "nothing"] {
+            let request = SearchRequest(term)
+            let all = ranked(apps, for: request, history: history, rememberKeywords: true, now: now)
+            for limit in [0, 1, 30, 600] {
+                let top = ranked(apps, for: request, history: history, rememberKeywords: true, now: now, limit: limit)
+                try expect(top.map(\.id) == all.prefix(limit).map(\.id), "Wrong top \(limit) for \(term)")
+            }
         }
     }
 
