@@ -50,15 +50,20 @@ enum CatalogSearchTests {
         let a = try install("A/Utilities/Tools/Demo.app")
         let b = try install("B/Demo.app")
         _ = try install("B/Demo.app/Contents/Helpers/Hidden.app")
-        let apps = AppCatalog.scan(directories: [root], running: [a, b], excluding: nil)
-        precondition(apps.count == 2)
-        let ids = Dictionary(uniqueKeysWithValues: apps.map { ($0.url.path, $0.id) })
-        precondition(ids[a.path] != ids[b.path])
+        let idA = "app:\(bundleID):\(a.resolvingSymlinksInPath().standardizedFileURL.path)"
+        let idB = "app:\(bundleID):\(b.resolvingSymlinksInPath().standardizedFileURL.path)"
+        precondition(idA != idB)
+        // The file enumerator can return a different spelling of the temporary directory.
+        let apps = AppCatalog.scan(directories: [root], running: [], excluding: nil)
+        precondition(apps.count == 2 && Set(apps.map(\.id)) == [idA, idB],
+                     "Unexpected directory scan: \(apps.map(\.id)), expected \(idA) and \(idB)")
+        let combined = AppCatalog.scan(directories: [root], running: [a, b], excluding: nil)
+        precondition(combined.count == 2 && Set(combined.map(\.id)) == [idA, idB])
         let reversed = AppCatalog.scan(directories: [], running: [b, a], excluding: nil)
-        precondition(reversed.map(\.id) == [ids[b.path]!, ids[a.path]!])
+        precondition(reversed.map(\.id) == [idB, idA])
         precondition(AppCatalog.scan(directories: [root], running: [b], excluding: bundleID).isEmpty)
         let single = AppCatalog.scan(directories: [], running: [a], excluding: nil)
-        precondition(single.count == 1 && single[0].id == ids[a.path])
+        precondition(single.map(\.id) == [idA])
 
         let now = Date()
         let request = SearchRequest("demo")
@@ -70,9 +75,9 @@ enum CatalogSearchTests {
         let saved = root.appendingPathComponent("usage.json")
         try history.save(to: saved)
         history = try UsageHistory.load(from: saved)
-        precondition(history.preference(for: request, now: now) == ids[a.path])
+        precondition(history.preference(for: request, now: now) == idA)
         precondition(history.usage(of: single[0].id, now: now).score == 1)
-        precondition(history.usage(of: ids[b.path]!, now: now).score == 0)
+        precondition(history.usage(of: idB, now: now).score == 0)
 
         precondition(ambiguous.migrateBundleKeys(using: apps))
         precondition(!ambiguous.migrateBundleKeys(using: single))
